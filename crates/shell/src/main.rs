@@ -176,6 +176,9 @@ struct Browser {
     editing: Option<omnibox::Omnibox>,
     /// The centered command bar (Ctrl+T), when open. Enter opens a new tab.
     command: Option<omnibox::Omnibox>,
+    /// A picture of the page shown dimmed behind the command bar, since the
+    /// real page has to be hidden for the bar to be drawn over it.
+    snapshot: Option<iced::widget::image::Handle>,
 }
 
 #[derive(Debug, Clone)]
@@ -306,7 +309,11 @@ impl Browser {
         };
         tab.last_active = clock;
         let url = tab.url.clone();
-        self.active = id;
+        let previous = std::mem::replace(&mut self.active, id);
+        if previous != id {
+            // Leaving a tab stops its videos (YouTube keeps playing).
+            with_engine(previous, |e| e.pause_media());
+        }
         self.address = url.clone();
 
         let bounds = self.page_bounds();
@@ -491,11 +498,13 @@ impl Browser {
                 if let Some(command) = &self.command {
                     let url = command.target();
                     self.command = None;
+                    self.snapshot = None;
                     return self.open_tab(url);
                 }
             }
             Message::CloseCommand => {
                 if self.command.take().is_some() {
+                    self.snapshot = None;
                     with_engine(self.active, |e| e.set_visible(true));
                 }
             }
@@ -509,6 +518,7 @@ impl Browser {
             Message::OpenSuggestion { url, new_tab } => {
                 if new_tab {
                     self.command = None;
+                    self.snapshot = None;
                     return self.open_tab(url);
                 }
                 self.editing = None;
@@ -524,10 +534,19 @@ impl Browser {
                 // otherwise cover the bar.
                 self.menu = None;
                 self.editing = None;
+                if self.command.is_some() {
+                    return iced::widget::operation::focus(COMMAND_ID);
+                }
                 self.command = Some(omnibox::Omnibox::new(&self.history));
+                self.snapshot = None;
+                // Take a picture of the page first where the engine can, so
+                // it stays visible (dimmed) behind the bar. The page is
+                // hidden once the picture arrives.
                 with_engine(self.active, |e| {
                     e.focus_parent();
-                    e.set_visible(false);
+                    if !e.capture() {
+                        e.set_visible(false);
+                    }
                 });
                 return iced::widget::operation::focus(COMMAND_ID);
             }
@@ -659,6 +678,28 @@ impl Browser {
                 self.save_session();
             }
             EngineEvent::NewWindowRequested(url) => return self.open_tab(url),
+            EngineEvent::UrlChanged(url) => {
+                tab.url = url.clone();
+                if active && self.editing.is_none() {
+                    self.address = url.clone();
+                }
+                self.save_session();
+                let title = self
+                    .tab_mut(id)
+                    .map(|t| t.title.clone())
+                    .unwrap_or_default();
+                self.history.record_visit(&url, &title);
+                return Task::none();
+            }
+            EngineEvent::Snapshot(png) => {
+                if active && self.command.is_some() {
+                    if !png.is_empty() {
+                        self.snapshot = Some(iced::widget::image::Handle::from_bytes(png));
+                    }
+                    with_engine(id, |e| e.set_visible(false));
+                }
+                return Task::none();
+            }
             EngineEvent::Shortcut(key) => {
                 let message = match key.as_str() {
                     "t" => Message::NewTab,
@@ -751,7 +792,25 @@ impl Browser {
         }
 
         // The webview is a native surface placed over the empty area on the right.
-        let base = container(row![sidebar, container(text("")).width(Length::Fill)])
+        let page: Element<'_, Message> = match (&self.command, &self.snapshot) {
+            (Some(_), Some(snapshot)) => container(
+                iced::widget::image(snapshot.clone())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .content_fit(iced::ContentFit::Fill),
+            )
+            .padding(
+                iced::Padding::ZERO
+                    .top(PAGE_MARGIN)
+                    .bottom(PAGE_MARGIN)
+                    .right(PAGE_MARGIN),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+            _ => container(text("")).width(Length::Fill).into(),
+        };
+        let base = container(row![sidebar, page])
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_| container::background(SIDEBAR_BG));
@@ -791,7 +850,9 @@ impl Browser {
         )
         .on_press(Message::Noop);
 
-        let top = (self.size.height * 0.2).max(40.0);
+        // Like Zen: the search field sits just above the middle of the
+        // window, with suggestions opening downwards.
+        let top = (self.size.height * 0.5 - 150.0).max(40.0);
         mouse_area(
             container(card)
                 .center_x(Length::Fill)
@@ -1054,7 +1115,7 @@ const ACTIVE_BG: Color = Color::from_rgb(0.23, 0.23, 0.27);
 const TEXT: Color = Color::from_rgb(0.88, 0.88, 0.92);
 const DIM_TEXT: Color = Color::from_rgb(0.55, 0.55, 0.6);
 const MENU_BG: Color = Color::from_rgb(0.15, 0.15, 0.18);
-const BACKDROP: Color = Color::from_rgba(0.06, 0.06, 0.08, 0.92);
+const BACKDROP: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.5);
 const ACCENT: Color = Color::from_rgb(0.55, 0.45, 0.95);
 
 fn icon_button(label: &str, message: Message) -> Element<'_, Message> {

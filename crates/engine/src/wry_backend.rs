@@ -19,6 +19,37 @@ window.addEventListener('keydown', function (e) {
   e.stopPropagation();
   window.ipc.postMessage('rbz-shortcut:' + key);
 }, true);
+(function () {
+  if (window.top !== window) return;
+  var last = location.href;
+  function report() {
+    if (location.href === last) return;
+    last = location.href;
+    window.ipc.postMessage('rbz-url:' + last);
+  }
+  ['pushState', 'replaceState'].forEach(function (name) {
+    var original = history[name];
+    history[name] = function () {
+      var result = original.apply(this, arguments);
+      setTimeout(report, 0);
+      return result;
+    };
+  });
+  window.addEventListener('popstate', report);
+  window.addEventListener('hashchange', report);
+})();
+"#;
+
+/// Pauses every audio and video element on the page, except on YouTube,
+/// which is often left playing music in the background.
+const PAUSE_SCRIPT: &str = r#"
+(function () {
+  var host = location.hostname;
+  if (host === 'youtube.com' || host.endsWith('.youtube.com')) return;
+  document.querySelectorAll('video, audio').forEach(function (m) {
+    try { m.pause(); } catch (e) {}
+  });
+})();
 "#;
 
 thread_local! {
@@ -47,6 +78,8 @@ fn profile_dir() -> Option<PathBuf> {
 /// WebKitGTK on Linux, WKWebView on macOS and WebView2 on Windows.
 pub struct WryEngine {
     view: WebView,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    events: Rc<dyn Fn(EngineEvent)>,
 }
 
 impl WryEngine {
@@ -60,7 +93,8 @@ impl WryEngine {
         bounds: Bounds,
         on_event: impl Fn(EngineEvent) + 'static,
     ) -> Result<Self, String> {
-        let tx = Rc::new(on_event);
+        let tx: Rc<dyn Fn(EngineEvent)> = Rc::new(on_event);
+        let events = Rc::clone(&tx);
         let title_tx = Rc::clone(&tx);
         let window_tx = Rc::clone(&tx);
         let ipc_tx = Rc::clone(&tx);
@@ -83,14 +117,18 @@ impl WryEngine {
                     })
                     .with_initialization_script(SHORTCUT_SCRIPT)
                     .with_ipc_handler(move |request| {
-                        if let Some(key) = request.body().strip_prefix("rbz-shortcut:") {
+                        let body = request.body();
+                        if let Some(key) = body.strip_prefix("rbz-shortcut:") {
                             ipc_tx(EngineEvent::Shortcut(key.to_string()));
+                        } else if let Some(url) = body.strip_prefix("rbz-url:") {
+                            ipc_tx(EngineEvent::UrlChanged(url.to_string()));
                         }
                     })
                     .with_new_window_req_handler(move |url, _features| {
                         window_tx(EngineEvent::NewWindowRequested(url));
                         NewWindowResponse::Deny
                     })
+                    .with_browser_tuning()
                     .build_as_child(parent)
             })
             .map_err(|e| e.to_string())?;
@@ -100,7 +138,37 @@ impl WryEngine {
             eprintln!("rbz: ad blocking unavailable: {err}");
         }
 
-        Ok(Self { view })
+        Ok(Self { view, events })
+    }
+}
+
+/// WebView2 startup flags. They apply to the shared browser processes, so
+/// every tab gets the same ones.
+#[cfg(windows)]
+const BROWSER_ARGS: &str = concat!(
+    // wry's defaults: no mini menu, no SmartScreen lookups.
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,",
+    // Don't keep whole previous pages alive in memory for the Back button.
+    "BackForwardCache",
+    // Render on the fast graphics card on PCs that have two, for smooth
+    // scrolling and video.
+    " --force_high_performance_gpu",
+);
+
+trait BrowserTuning {
+    fn with_browser_tuning(self) -> Self;
+}
+
+impl BrowserTuning for WebViewBuilder<'_> {
+    #[cfg(windows)]
+    fn with_browser_tuning(self) -> Self {
+        use wry::WebViewBuilderExtWindows;
+        self.with_additional_browser_args(BROWSER_ARGS)
+    }
+
+    #[cfg(not(windows))]
+    fn with_browser_tuning(self) -> Self {
+        self
     }
 }
 
@@ -148,5 +216,20 @@ impl Engine for WryEngine {
 
     fn current_url(&self) -> Option<String> {
         self.view.url().ok()
+    }
+
+    fn pause_media(&self) {
+        let _ = self.view.evaluate_script(PAUSE_SCRIPT);
+    }
+
+    #[cfg(windows)]
+    fn capture(&self) -> bool {
+        let events = Rc::clone(&self.events);
+        crate::windows::capture_png(&self.view, move |png| events(EngineEvent::Snapshot(png)))
+    }
+
+    #[cfg(not(windows))]
+    fn capture(&self) -> bool {
+        false
     }
 }

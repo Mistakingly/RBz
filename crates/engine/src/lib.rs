@@ -32,6 +32,12 @@ pub enum EngineEvent {
     NewWindowRequested(String),
     /// A browser shortcut (Ctrl/Cmd + key) pressed while the page had focus.
     Shortcut(String),
+    /// The page changed its address without a page load (for example a
+    /// video opened on YouTube or X, which are single-page apps).
+    UrlChanged(String),
+    /// A picture of the page, as PNG bytes, asked for with
+    /// [`Engine::capture`]. Empty when the capture failed.
+    Snapshot(Vec<u8>),
 }
 
 /// What the shell can ask any engine backend to do.
@@ -49,6 +55,12 @@ pub trait Engine {
     /// background so the engine can reduce their memory use.
     fn set_visible(&self, visible: bool);
     fn current_url(&self) -> Option<String>;
+    /// Pauses any audio or video playing on the page.
+    fn pause_media(&self);
+    /// Asks for a picture of the page, delivered later as
+    /// [`EngineEvent::Snapshot`]. Returns false when the backend cannot
+    /// take one, in which case no event follows.
+    fn capture(&self) -> bool;
 }
 
 /// Prepares the platform toolkit the engine needs. Call once on the main

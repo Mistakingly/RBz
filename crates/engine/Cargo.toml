@@ -15,5 +15,5 @@ gtk = "0.19"
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
-windows = "0.62"
+windows = { version = "0.62", features = ["Win32_System_Com_StructuredStorage"] }
 windows-core = "0.62"

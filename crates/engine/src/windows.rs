@@ -2,7 +2,13 @@
 //! WebView2 when a tab is in the background so it can trim its memory.
 
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
-use webview2_com::{WebResourceRequestedEventHandler, take_pwstr};
+use webview2_com::{
+    CapturePreviewCompletedHandler, TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
+    take_pwstr,
+};
+use windows::Win32::Foundation::HGLOBAL;
+use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STREAM_SEEK_SET};
 use windows::core::{Interface, PWSTR, w};
 use wry::{MemoryUsageLevel, WebView, WebViewExtWindows};
 
@@ -11,16 +17,21 @@ pub fn install_request_filter(view: &WebView) -> windows::core::Result<()> {
     let webview = view.webview();
     let environment = view.environment();
     unsafe {
+        // Only the kinds of requests ads and trackers use. Pages themselves
+        // and video/audio streams are never blocked, so skipping them saves
+        // a round trip to this thread for every one (smoother video).
         // Prefer the newer API so requests from iframes (where many ads
         // live) are covered too; fall back on older WebView2 runtimes.
-        match webview.cast::<ICoreWebView2_22>() {
-            Ok(webview22) => webview22.AddWebResourceRequestedFilterWithRequestSourceKinds(
-                w!("*"),
-                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-                COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-            )?,
-            Err(_) => webview
-                .AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?,
+        let webview22 = webview.cast::<ICoreWebView2_22>().ok();
+        for context in FILTERED {
+            match &webview22 {
+                Some(webview22) => webview22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                    w!("*"),
+                    context,
+                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+                )?,
+                None => webview.AddWebResourceRequestedFilter(w!("*"), context)?,
+            }
         }
 
         let handler = WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {
@@ -60,6 +71,19 @@ pub fn install_request_filter(view: &WebView) -> windows::core::Result<()> {
     Ok(())
 }
 
+const FILTERED: [COREWEBVIEW2_WEB_RESOURCE_CONTEXT; 10] = [
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_EVENT_SOURCE,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER,
+];
+
 fn request_type(context: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str {
     match context {
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => "script",
@@ -76,7 +100,9 @@ fn request_type(context: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str {
     }
 }
 
-/// Background tabs ask WebView2 to keep as little in memory as it can.
+/// Background tabs ask WebView2 to keep as little in memory as it can, and
+/// are suspended (scripts and timers stop, memory is trimmed) unless they
+/// are playing audio, so music or a YouTube video keeps going.
 pub fn set_background(view: &WebView, background: bool) {
     let level = if background {
         MemoryUsageLevel::Low
@@ -84,4 +110,71 @@ pub fn set_background(view: &WebView, background: bool) {
         MemoryUsageLevel::Normal
     };
     let _ = view.set_memory_usage_level(level);
+    if !background {
+        return; // a suspended webview resumes by itself once visible
+    }
+    let webview = view.webview();
+    unsafe {
+        let mut playing = windows::core::BOOL::default();
+        if let Ok(webview8) = webview.cast::<ICoreWebView2_8>()
+            && webview8.IsDocumentPlayingAudio(&mut playing).is_ok()
+            && playing.as_bool()
+        {
+            return;
+        }
+        if let Ok(webview3) = webview.cast::<ICoreWebView2_3>() {
+            let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+            let _ = webview3.TrySuspend(&handler);
+        }
+    }
+}
+
+/// Takes a PNG picture of what `view` shows and passes it to `done` (empty
+/// bytes on failure). Returns false if the capture could not start.
+pub fn capture_png(view: &WebView, done: impl FnOnce(Vec<u8>) + 'static) -> bool {
+    let start = || -> windows::core::Result<()> {
+        let webview = view.webview();
+        let stream = unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true)? };
+        let target = stream.clone();
+        let handler = CapturePreviewCompletedHandler::create(Box::new(move |result| {
+            let png = result
+                .and_then(|()| read_stream(&target))
+                .unwrap_or_default();
+            done(png);
+            Ok(())
+        }));
+        unsafe {
+            webview.CapturePreview(
+                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                &stream,
+                &handler,
+            )
+        }
+    };
+    match start() {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!("rbz: page capture failed: {err}");
+            false
+        }
+    }
+}
+
+fn read_stream(stream: &IStream) -> windows::core::Result<Vec<u8>> {
+    unsafe {
+        let mut stat = Default::default();
+        stream.Stat(&mut stat, STATFLAG_NONAME)?;
+        stream.Seek(0, STREAM_SEEK_SET, None)?;
+        let mut bytes = vec![0u8; stat.cbSize as usize];
+        let mut read = 0u32;
+        stream
+            .Read(
+                bytes.as_mut_ptr().cast(),
+                bytes.len() as u32,
+                Some(&mut read),
+            )
+            .ok()?;
+        bytes.truncate(read as usize);
+        Ok(bytes)
+    }
 }
