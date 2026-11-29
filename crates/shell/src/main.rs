@@ -36,6 +36,9 @@ const INITIAL_SIZE: Size = Size::new(1280.0, 800.0);
 /// reload from their URL when selected again.
 const MAX_LIVE_TABS: usize = 5;
 const ADDRESS_ID: &str = "address";
+/// Window and taskbar icon: 64x64 raw RGBA made from assets/icon.png.
+const ICON_RGBA: &[u8] = include_bytes!("../../../assets/icon-64.rgba");
+const ICON_SIZE: u32 = 64;
 
 type TabId = u64;
 
@@ -90,7 +93,11 @@ fn main() -> iced::Result {
         .title(Browser::title)
         .subscription(Browser::subscription)
         .theme(Theme::Dark)
-        .window_size(INITIAL_SIZE)
+        .window(window::Settings {
+            size: INITIAL_SIZE,
+            icon: window::icon::from_rgba(ICON_RGBA.to_vec(), ICON_SIZE, ICON_SIZE).ok(),
+            ..window::Settings::default()
+        })
         .run()
 }
 
