@@ -35,7 +35,7 @@ RBz now has a Zen-style vertical sidebar with back, forward and reload buttons, 
 
 Tabs work the Zen way: the button on a loaded tab is **−** and unloads it, keeping the tab but freeing its memory. An unloaded tab is dimmed and its button becomes **✕**, which closes it. Right-click a tab for Reload, Unload, Pin/Unpin and Close. Pinned tabs sit at the top and are never closed or unloaded automatically.
 
-Your open tabs come back when you restart RBz. Sign-ins, cookies and site data are kept in one profile folder (`%LOCALAPPDATA%\RBz\Profile` on Windows), so they survive restarts and new downloads of the exe.
+Your open tabs come back when you restart RBz, and the pages you visit are saved to history. Click **History** in the sidebar (or press Ctrl+H) to search it, reopen a page or clear it. Sign-ins, cookies and site data are kept in one profile folder (`%LOCALAPPDATA%\RBz\Profile` on Windows), so they survive restarts and new downloads of the exe.
 
 On Windows, RBz blocks ads and trackers using the EasyList and EasyPrivacy lists. The lists are downloaded once and refreshed weekly. Background tabs are also switched to WebView2's low-memory mode.
 

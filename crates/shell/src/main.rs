@@ -7,6 +7,7 @@
 // Release builds on Windows open without a console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod history;
 mod session;
 
 use std::cell::RefCell;
@@ -156,6 +157,10 @@ struct Browser {
     error: Option<String>,
     /// The tab whose right-click menu is open.
     menu: Option<TabId>,
+    history: history::History,
+    /// Whether the sidebar shows history instead of tabs.
+    show_history: bool,
+    history_query: String,
 }
 
 #[derive(Debug, Clone)]
@@ -179,6 +184,10 @@ enum Message {
     ReloadTab(TabId),
     OpenMenu(TabId),
     CloseMenu,
+    ToggleHistory,
+    HistoryQuery(String),
+    OpenFromHistory(String),
+    ClearHistory,
     FocusAddress,
     ChromeClicked,
     Engine(TabId, EngineEvent),
@@ -191,6 +200,7 @@ impl Browser {
             size: INITIAL_SIZE,
             ..Self::default()
         };
+        browser.history = history::History::load();
         // Restore the last session: tabs come back unloaded, except the one
         // that was active, which loads once the window is ready.
         let mut active = None;
@@ -496,7 +506,22 @@ impl Browser {
                     Some(id)
                 };
             }
-            Message::CloseMenu => self.menu = None,
+            Message::CloseMenu => {
+                self.menu = None;
+                self.show_history = false;
+            }
+            Message::ToggleHistory => {
+                self.menu = None;
+                self.show_history = !self.show_history;
+                self.history_query.clear();
+            }
+            Message::HistoryQuery(query) => self.history_query = query,
+            Message::OpenFromHistory(url) => {
+                self.show_history = false;
+                self.address = url;
+                return self.update(Message::Go);
+            }
+            Message::ClearHistory => self.history.clear(),
             Message::CloseTab(id) => {
                 self.menu = None;
                 return self.close_tab(id);
@@ -521,8 +546,19 @@ impl Browser {
         let Some(tab) = self.tab_mut(id) else {
             return Task::none();
         };
+        // Record history before the tab is updated (it borrows `self`).
+        let (visit, title_for) = match &event {
+            EngineEvent::LoadFinished(url) => (Some((url.clone(), tab.title.clone())), None),
+            EngineEvent::TitleChanged(title) => (None, Some((tab.url.clone(), title.clone()))),
+            _ => (None, None),
+        };
         match event {
             EngineEvent::LoadStarted(url) | EngineEvent::LoadFinished(url) => {
+                if loading && url != tab.url {
+                    // A new page: drop the old title so history and the tab
+                    // never pair the new URL with the previous page's title.
+                    tab.title.clear();
+                }
                 tab.loading = loading;
                 tab.url = url.clone();
                 // A blank new tab keeps an empty address bar to type into.
@@ -538,6 +574,12 @@ impl Browser {
                 self.save_session();
             }
             EngineEvent::NewWindowRequested(url) => return self.open_tab(url),
+        }
+        if let Some((url, title)) = visit {
+            self.history.record_visit(&url, &title);
+        }
+        if let Some((url, title)) = title_for {
+            self.history.record_title(&url, &title);
         }
         Task::none()
     }
@@ -567,6 +609,14 @@ impl Browser {
             .padding([7, 10])
             .on_press(Message::NewTab)
             .style(|_, status| tab_style(false, status));
+        let history_button = button(text("History").size(13))
+            .padding([7, 10])
+            .on_press(Message::ToggleHistory)
+            .style({
+                let open = self.show_history;
+                move |_, status| tab_style(open, status)
+            });
+        let actions = row![new_tab, history_button].spacing(4);
 
         let mut tabs = column![].spacing(2);
         let pinned_count = self.tabs.iter().filter(|t| t.pinned).count();
@@ -585,7 +635,12 @@ impl Browser {
             }
         }
 
-        let mut sidebar = column![nav, address, new_tab, scrollable(tabs).height(Length::Fill)]
+        let list: Element<'_, Message> = if self.show_history {
+            self.history_view()
+        } else {
+            scrollable(tabs).height(Length::Fill).into()
+        };
+        let mut sidebar = column![nav, address, actions, list]
             .spacing(8)
             .padding([PAGE_MARGIN, 8.0])
             .width(SIDEBAR_WIDTH);
@@ -640,6 +695,74 @@ impl Browser {
             .style(move |_, status| tab_style(active, status));
         mouse_area(row)
             .on_right_press(Message::OpenMenu(tab.id))
+            .into()
+    }
+
+    /// The history panel: a search box and recent visits, newest first.
+    fn history_view(&self) -> Element<'_, Message> {
+        let query = self.history_query.to_lowercase();
+        let search = text_input("Search history", &self.history_query)
+            .on_input(Message::HistoryQuery)
+            .padding([6, 10])
+            .size(13)
+            .style(address_style);
+
+        let mut list = column![].spacing(1);
+        let matches = self
+            .history
+            .entries()
+            .filter(|e| {
+                query.is_empty()
+                    || e.url.to_lowercase().contains(&query)
+                    || e.title.to_lowercase().contains(&query)
+            })
+            .take(300);
+        let mut any = false;
+        for entry in matches {
+            any = true;
+            let title = if entry.title.is_empty() {
+                entry.url.as_str()
+            } else {
+                entry.title.as_str()
+            };
+            let detail = format!(
+                "{}  \u{00B7}  {}",
+                history::ago(entry.time),
+                host(&entry.url)
+            );
+            let item = column![
+                text(title).size(13).wrapping(Wrapping::None),
+                text(detail)
+                    .size(11)
+                    .color(DIM_TEXT)
+                    .wrapping(Wrapping::None),
+            ]
+            .spacing(1);
+            list = list.push(
+                button(container(item).clip(true).width(Length::Fill))
+                    .width(Length::Fill)
+                    .padding([5, 10])
+                    .on_press(Message::OpenFromHistory(entry.url.clone()))
+                    .style(|_, status| tab_style(false, status)),
+            );
+        }
+        if !any {
+            let empty = if self.history.is_empty() {
+                "No history yet"
+            } else {
+                "No matches"
+            };
+            list = list.push(container(text(empty).size(13).color(DIM_TEXT)).padding([5, 10]));
+        }
+
+        let clear = button(text("Clear history").size(12))
+            .padding([5, 10])
+            .on_press(Message::ClearHistory)
+            .style(|_, status| flat_style(status));
+
+        column![search, scrollable(list).height(Length::Fill), clear]
+            .spacing(6)
+            .height(Length::Fill)
             .into()
     }
 
@@ -710,12 +833,19 @@ impl Browser {
     }
 }
 
+/// The host part of a URL, for compact display.
+fn host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split(['/', '?', '#']).next().unwrap_or(rest)
+}
+
 /// Keyboard shortcuts, active while the browser chrome has focus.
 fn shortcut(key: &keyboard::Key) -> Option<Message> {
     match key.as_ref() {
         keyboard::Key::Character("t") => Some(Message::NewTab),
         keyboard::Key::Character("w") => Some(Message::CloseActiveTab),
         keyboard::Key::Character("l") => Some(Message::FocusAddress),
+        keyboard::Key::Character("h") => Some(Message::ToggleHistory),
         keyboard::Key::Named(key::Named::F5) => Some(Message::Reload),
         _ => None,
     }
