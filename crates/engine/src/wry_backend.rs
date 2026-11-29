@@ -1,10 +1,34 @@
+use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use raw_window_handle::HasWindowHandle;
 use wry::dpi::{LogicalPosition, LogicalSize};
-use wry::{NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
+use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 
 use crate::{Bounds, Engine, EngineEvent};
+
+thread_local! {
+    // One shared context for every tab: one profile on disk (cookies,
+    // logins, cache, site data) and, on Windows, one set of WebView2
+    // processes instead of one per tab.
+    static CONTEXT: RefCell<WebContext> = RefCell::new(WebContext::new(profile_dir()));
+}
+
+/// The browser profile folder, which must not depend on where the exe is,
+/// or every new download would start signed out with no site data.
+fn profile_dir() -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+    }?;
+    let dir = base.join("RBz").join("Profile");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
 
 /// Engine backend built on the operating system's WebView, through wry:
 /// WebKitGTK on Linux, WKWebView on macOS and WebView2 on Windows.
@@ -27,25 +51,28 @@ impl WryEngine {
         let title_tx = Rc::clone(&tx);
         let window_tx = Rc::clone(&tx);
 
-        let view = WebViewBuilder::new()
-            .with_url(url)
-            .with_bounds(to_rect(bounds))
-            .with_focused(false)
-            .with_on_page_load_handler(move |event, url| {
-                let event = match event {
-                    PageLoadEvent::Started => EngineEvent::LoadStarted(url),
-                    PageLoadEvent::Finished => EngineEvent::LoadFinished(url),
-                };
-                tx(event);
+        let view = CONTEXT
+            .with_borrow_mut(|context| {
+                WebViewBuilder::new_with_web_context(context)
+                    .with_url(url)
+                    .with_bounds(to_rect(bounds))
+                    .with_focused(false)
+                    .with_on_page_load_handler(move |event, url| {
+                        let event = match event {
+                            PageLoadEvent::Started => EngineEvent::LoadStarted(url),
+                            PageLoadEvent::Finished => EngineEvent::LoadFinished(url),
+                        };
+                        tx(event);
+                    })
+                    .with_document_title_changed_handler(move |title| {
+                        title_tx(EngineEvent::TitleChanged(title));
+                    })
+                    .with_new_window_req_handler(move |url, _features| {
+                        window_tx(EngineEvent::NewWindowRequested(url));
+                        NewWindowResponse::Deny
+                    })
+                    .build_as_child(parent)
             })
-            .with_document_title_changed_handler(move |title| {
-                title_tx(EngineEvent::TitleChanged(title));
-            })
-            .with_new_window_req_handler(move |url, _features| {
-                window_tx(EngineEvent::NewWindowRequested(url));
-                NewWindowResponse::Deny
-            })
-            .build_as_child(parent)
             .map_err(|e| e.to_string())?;
 
         #[cfg(windows)]

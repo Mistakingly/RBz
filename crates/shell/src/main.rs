@@ -7,7 +7,7 @@
 // Release builds on Windows open without a console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod pins;
+mod session;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -91,6 +91,19 @@ fn main() -> iced::Result {
         .theme(Theme::Dark)
         .window_size(INITIAL_SIZE)
         .run()
+}
+
+/// Where RBz keeps its settings and session.
+fn config_dir() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let base = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    }?;
+    Some(base.join("RBz"))
 }
 
 /// wry can only embed a child webview into an X11 window on Linux, so run
@@ -178,14 +191,25 @@ impl Browser {
             size: INITIAL_SIZE,
             ..Self::default()
         };
-        for pin in pins::load() {
-            let id = browser.add_tab(pin.url);
+        // Restore the last session: tabs come back unloaded, except the one
+        // that was active, which loads once the window is ready.
+        let mut active = None;
+        for saved in session::load() {
+            let id = browser.add_tab(saved.url);
             if let Some(tab) = browser.tab_mut(id) {
-                tab.title = pin.title;
-                tab.pinned = true;
+                tab.title = saved.title;
+                tab.pinned = saved.pinned;
+            }
+            if saved.active {
+                active = Some(id);
             }
         }
-        browser.active = browser.add_tab(HOME_URL.to_string());
+        browser.tabs.sort_by_key(|t| !t.pinned);
+        browser.active = match (active, browser.tabs.first()) {
+            (Some(id), _) => id,
+            (None, Some(first)) => first.id,
+            (None, None) => browser.add_tab(HOME_URL.to_string()),
+        };
         (browser, window::oldest().map(Message::WindowReady))
     }
 
@@ -235,6 +259,12 @@ impl Browser {
 
     /// Shows the given tab, creating its webview if it has none.
     fn activate(&mut self, id: TabId) -> Task<Message> {
+        let task = self.show_tab(id);
+        self.save_session();
+        task
+    }
+
+    fn show_tab(&mut self, id: TabId) -> Task<Message> {
         self.clock += 1;
         let clock = self.clock;
         let Some(tab) = self.tab_mut(id) else {
@@ -329,17 +359,19 @@ impl Browser {
         }
     }
 
-    fn save_pins(&self) {
-        let pins: Vec<pins::Pin> = self
+    fn save_session(&self) {
+        let tabs: Vec<session::SavedTab> = self
             .tabs
             .iter()
-            .filter(|t| t.pinned)
-            .map(|t| pins::Pin {
+            .filter(|t| !t.url.is_empty() && t.url != "about:blank")
+            .map(|t| session::SavedTab {
                 url: t.url.clone(),
                 title: t.title.clone(),
+                pinned: t.pinned,
+                active: t.id == self.active,
             })
             .collect();
-        pins::save(&pins);
+        session::save(&tabs);
     }
 
     fn close_tab(&mut self, id: TabId) -> Task<Message> {
@@ -352,6 +384,7 @@ impl Browser {
         }
         self.tabs.remove(index);
         ENGINES.with_borrow_mut(|engines| engines.remove(&id));
+        self.save_session();
 
         if self.tabs.is_empty() {
             return self.open_tab(HOME_URL.to_string());
@@ -446,7 +479,7 @@ impl Browser {
                 }
                 // Keep pinned tabs together at the top, in pin order.
                 self.tabs.sort_by_key(|t| !t.pinned);
-                self.save_pins();
+                self.save_session();
             }
             Message::ReloadTab(id) => {
                 self.menu = None;
@@ -496,12 +529,13 @@ impl Browser {
                 if active && url != "about:blank" {
                     self.address = url;
                 }
+                if !loading {
+                    self.save_session();
+                }
             }
             EngineEvent::TitleChanged(title) => {
                 tab.title = title;
-                if tab.pinned {
-                    self.save_pins();
-                }
+                self.save_session();
             }
             EngineEvent::NewWindowRequested(url) => return self.open_tab(url),
         }
