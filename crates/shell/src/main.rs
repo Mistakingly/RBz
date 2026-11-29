@@ -8,6 +8,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod history;
+mod omnibox;
 mod session;
 
 use std::cell::RefCell;
@@ -19,7 +20,9 @@ use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded
 use iced::futures::{Stream, StreamExt};
 use iced::keyboard::{self, key};
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, mouse_area, row, scrollable, text, text_input};
+use iced::widget::{
+    button, column, container, mouse_area, row, scrollable, stack, text, text_input,
+};
 use iced::window::{self, Window};
 use iced::{
     Background, Border, Color, Element, Event, Length, Size, Subscription, Task, Theme, mouse,
@@ -36,6 +39,7 @@ const INITIAL_SIZE: Size = Size::new(1280.0, 800.0);
 /// reload from their URL when selected again.
 const MAX_LIVE_TABS: usize = 5;
 const ADDRESS_ID: &str = "address";
+const COMMAND_ID: &str = "command";
 /// Window and taskbar icon: 64x64 raw RGBA made from assets/icon.png.
 const ICON_RGBA: &[u8] = include_bytes!("../../../assets/icon-64.rgba");
 const ICON_SIZE: u32 = 64;
@@ -168,6 +172,10 @@ struct Browser {
     /// Whether the sidebar shows history instead of tabs.
     show_history: bool,
     history_query: String,
+    /// Set while the sidebar address bar is being edited.
+    editing: Option<omnibox::Omnibox>,
+    /// The centered command bar (Ctrl+T), when open. Enter opens a new tab.
+    command: Option<omnibox::Omnibox>,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +204,15 @@ enum Message {
     OpenFromHistory(String),
     ClearHistory,
     FocusAddress,
+    CommandChanged(String),
+    CommandSubmit,
+    CloseCommand,
+    MoveSelection(i32),
+    OpenSuggestion {
+        url: String,
+        new_tab: bool,
+    },
+    Noop,
     ChromeClicked,
     Engine(TabId, EngineEvent),
     PumpPlatform,
@@ -450,32 +467,73 @@ impl Browser {
                     with_engine(self.active, |e| e.set_bounds(bounds));
                 }
             }
-            Message::AddressChanged(value) => self.address = value,
-            Message::Go => {
-                let url = normalize_input(&self.address);
-                self.address = url.clone();
-                if let Some(tab) = self.tab_mut(self.active) {
-                    tab.url = url.clone();
+            Message::AddressChanged(value) => {
+                let editing = self.editing.get_or_insert_with(omnibox::Omnibox::default);
+                if let Some((start, end)) = editing.input(value, &self.history) {
+                    return iced::widget::operation::select_range(ADDRESS_ID, start, end);
                 }
-                let live = ENGINES.with_borrow(|e| e.contains_key(&self.active));
-                if !live {
-                    return self.activate(self.active);
-                }
-                with_engine(self.active, |e| {
-                    e.navigate(&url);
-                    e.focus();
-                });
             }
+            Message::Go => {
+                let url = match self.editing.take() {
+                    Some(editing) => editing.target(),
+                    None => normalize_input(&self.address),
+                };
+                return self.navigate(url);
+            }
+            Message::CommandChanged(value) => {
+                if let Some(command) = &mut self.command
+                    && let Some((start, end)) = command.input(value, &self.history)
+                {
+                    return iced::widget::operation::select_range(COMMAND_ID, start, end);
+                }
+            }
+            Message::CommandSubmit => {
+                if let Some(command) = &self.command {
+                    let url = command.target();
+                    self.command = None;
+                    return self.open_tab(url);
+                }
+            }
+            Message::CloseCommand => {
+                if self.command.take().is_some() {
+                    with_engine(self.active, |e| e.set_visible(true));
+                }
+            }
+            Message::MoveSelection(step) => {
+                if let Some(command) = &mut self.command {
+                    command.move_selection(step);
+                } else if let Some(editing) = &mut self.editing {
+                    editing.move_selection(step);
+                }
+            }
+            Message::OpenSuggestion { url, new_tab } => {
+                if new_tab {
+                    self.command = None;
+                    return self.open_tab(url);
+                }
+                self.editing = None;
+                return self.navigate(url);
+            }
+            Message::Noop => {}
             Message::Back => with_engine(self.active, |e| e.back()),
             Message::Forward => with_engine(self.active, |e| e.forward()),
             Message::Reload => with_engine(self.active, |e| e.reload()),
             Message::NewTab => {
-                let task = self.open_tab("about:blank".to_string());
-                self.address.clear();
-                return task.chain(iced::widget::operation::focus(ADDRESS_ID));
+                // Zen-style: a search bar in the middle of the window. The
+                // page is hidden meanwhile, because the native webview would
+                // otherwise cover the bar.
+                self.menu = None;
+                self.editing = None;
+                self.command = Some(omnibox::Omnibox::new(&self.history));
+                with_engine(self.active, |e| {
+                    e.focus_parent();
+                    e.set_visible(false);
+                });
+                return iced::widget::operation::focus(COMMAND_ID);
             }
             Message::SelectTab(id) => {
                 self.menu = None;
+                self.editing = None;
                 return self.activate(id);
             }
             Message::TabButton(id) => {
@@ -514,8 +572,12 @@ impl Browser {
                 };
             }
             Message::CloseMenu => {
+                if self.command.is_some() {
+                    return self.update(Message::CloseCommand);
+                }
                 self.menu = None;
                 self.show_history = false;
+                self.editing = None;
             }
             Message::ToggleHistory => {
                 self.menu = None;
@@ -525,8 +587,8 @@ impl Browser {
             Message::HistoryQuery(query) => self.history_query = query,
             Message::OpenFromHistory(url) => {
                 self.show_history = false;
-                self.address = url;
-                return self.update(Message::Go);
+                self.editing = None;
+                return self.navigate(url);
             }
             Message::ClearHistory => self.history.clear(),
             Message::CloseTab(id) => {
@@ -544,6 +606,22 @@ impl Browser {
             Message::Engine(id, event) => return self.apply(id, event),
             Message::PumpPlatform => rbz_engine::pump_platform(),
         }
+        Task::none()
+    }
+
+    /// Loads `url` in the active tab.
+    fn navigate(&mut self, url: String) -> Task<Message> {
+        self.address = url.clone();
+        if let Some(tab) = self.tab_mut(self.active) {
+            tab.url = url.clone();
+        }
+        if !Self::is_loaded(self.active) {
+            return self.activate(self.active);
+        }
+        with_engine(self.active, |e| {
+            e.navigate(&url);
+            e.focus();
+        });
         Task::none()
     }
 
@@ -581,6 +659,16 @@ impl Browser {
                 self.save_session();
             }
             EngineEvent::NewWindowRequested(url) => return self.open_tab(url),
+            EngineEvent::Shortcut(key) => {
+                let message = match key.as_str() {
+                    "t" => Message::NewTab,
+                    "w" => Message::CloseActiveTab,
+                    "l" => Message::FocusAddress,
+                    "h" => Message::ToggleHistory,
+                    _ => return Task::none(),
+                };
+                return self.update(message);
+            }
         }
         if let Some((url, title)) = visit {
             self.history.record_visit(&url, &title);
@@ -603,7 +691,8 @@ impl Browser {
         ]
         .spacing(2);
 
-        let address = text_input("Search Google or type a URL", &self.address)
+        let shown = self.editing.as_ref().map_or(&self.address, |e| &e.value);
+        let address = text_input("Search Google or type a URL", shown)
             .id(ADDRESS_ID)
             .on_input(Message::AddressChanged)
             .on_submit(Message::Go)
@@ -647,7 +736,13 @@ impl Browser {
         } else {
             scrollable(tabs).height(Length::Fill).into()
         };
-        let mut sidebar = column![nav, address, actions, list]
+        let mut top = column![address].spacing(4);
+        if let Some(editing) = &self.editing
+            && !editing.suggestions.is_empty()
+        {
+            top = top.push(suggestion_list(editing, false, 12));
+        }
+        let mut sidebar = column![nav, top, actions, list]
             .spacing(8)
             .padding([PAGE_MARGIN, 8.0])
             .width(SIDEBAR_WIDTH);
@@ -656,11 +751,56 @@ impl Browser {
         }
 
         // The webview is a native surface placed over the empty area on the right.
-        container(row![sidebar, container(text("")).width(Length::Fill)])
+        let base = container(row![sidebar, container(text("")).width(Length::Fill)])
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_| container::background(SIDEBAR_BG))
-            .into()
+            .style(|_| container::background(SIDEBAR_BG));
+
+        match &self.command {
+            Some(command) => stack![base, self.command_bar(command)].into(),
+            None => base.into(),
+        }
+    }
+
+    /// The centered search bar shown by Ctrl+T and the New tab button.
+    fn command_bar<'a>(&self, command: &'a omnibox::Omnibox) -> Element<'a, Message> {
+        let input = text_input("Search Google or type a URL", &command.value)
+            .id(COMMAND_ID)
+            .on_input(Message::CommandChanged)
+            .on_submit(Message::CommandSubmit)
+            .padding([12, 16])
+            .size(17)
+            .style(address_style);
+        let mut card = column![input].spacing(6);
+        if !command.suggestions.is_empty() {
+            card = card.push(suggestion_list(command, true, 14));
+        }
+        let card = mouse_area(
+            container(card)
+                .padding(10)
+                .width(640)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(MENU_BG)),
+                    border: Border {
+                        radius: 14.0.into(),
+                        width: 1.0,
+                        color: FIELD_BG,
+                    },
+                    ..container::Style::default()
+                }),
+        )
+        .on_press(Message::Noop);
+
+        let top = (self.size.height * 0.2).max(40.0);
+        mouse_area(
+            container(card)
+                .center_x(Length::Fill)
+                .height(Length::Fill)
+                .padding(iced::Padding::ZERO.top(top))
+                .style(|_| container::background(BACKDROP)),
+        )
+        .on_press(Message::CloseCommand)
+        .into()
     }
 
     fn tab_row<'a>(&self, tab: &'a Tab) -> Element<'a, Message> {
@@ -828,6 +968,14 @@ impl Browser {
                     key: keyboard::Key::Named(key::Named::Escape),
                     ..
                 }) => Some(Message::CloseMenu),
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(key::Named::ArrowDown),
+                    ..
+                }) => Some(Message::MoveSelection(1)),
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(key::Named::ArrowUp),
+                    ..
+                }) => Some(Message::MoveSelection(-1)),
                 Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
                     if modifiers.command() =>
                 {
@@ -838,6 +986,47 @@ impl Browser {
             pump,
         ])
     }
+}
+
+/// Dropdown rows for an address bar: past searches and pages, the picked
+/// one highlighted.
+fn suggestion_list(omnibox: &omnibox::Omnibox, new_tab: bool, size: u32) -> Element<'_, Message> {
+    let size = size as f32;
+    let mut list = column![].spacing(1);
+    for (i, suggestion) in omnibox.suggestions.iter().enumerate() {
+        let (main, detail) = match suggestion {
+            history::Suggestion::Search(terms) => (terms.as_str(), "Google search".to_string()),
+            history::Suggestion::Page { url, title } => {
+                let bare = history::bare(url);
+                if title.is_empty() {
+                    (bare, String::new())
+                } else {
+                    (title.as_str(), bare.to_string())
+                }
+            }
+        };
+        let mut item = column![text(main).size(size).wrapping(Wrapping::None)].spacing(1);
+        if !detail.is_empty() {
+            item = item.push(
+                text(detail)
+                    .size(size - 2.0)
+                    .color(DIM_TEXT)
+                    .wrapping(Wrapping::None),
+            );
+        }
+        let selected = omnibox.selected == Some(i);
+        list = list.push(
+            button(container(item).clip(true).width(Length::Fill))
+                .width(Length::Fill)
+                .padding([5, 10])
+                .on_press(Message::OpenSuggestion {
+                    url: omnibox::suggestion_url(suggestion),
+                    new_tab,
+                })
+                .style(move |_, status| tab_style(selected, status)),
+        );
+    }
+    list.into()
 }
 
 /// The host part of a URL, for compact display.
@@ -865,6 +1054,7 @@ const ACTIVE_BG: Color = Color::from_rgb(0.23, 0.23, 0.27);
 const TEXT: Color = Color::from_rgb(0.88, 0.88, 0.92);
 const DIM_TEXT: Color = Color::from_rgb(0.55, 0.55, 0.6);
 const MENU_BG: Color = Color::from_rgb(0.15, 0.15, 0.18);
+const BACKDROP: Color = Color::from_rgba(0.06, 0.06, 0.08, 0.92);
 const ACCENT: Color = Color::from_rgb(0.55, 0.45, 0.95);
 
 fn icon_button(label: &str, message: Message) -> Element<'_, Message> {

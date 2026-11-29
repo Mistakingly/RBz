@@ -8,6 +8,19 @@ use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBu
 
 use crate::{Bounds, Engine, EngineEvent};
 
+/// Forwards browser shortcuts from the page to the shell, so Ctrl+T and the
+/// rest work whether the page or the sidebar has keyboard focus.
+const SHORTCUT_SCRIPT: &str = r#"
+window.addEventListener('keydown', function (e) {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+  var key = (e.key || '').toLowerCase();
+  if (['t', 'w', 'l', 'h'].indexOf(key) === -1) return;
+  e.preventDefault();
+  e.stopPropagation();
+  window.ipc.postMessage('rbz-shortcut:' + key);
+}, true);
+"#;
+
 thread_local! {
     // One shared context for every tab: one profile on disk (cookies,
     // logins, cache, site data) and, on Windows, one set of WebView2
@@ -50,6 +63,7 @@ impl WryEngine {
         let tx = Rc::new(on_event);
         let title_tx = Rc::clone(&tx);
         let window_tx = Rc::clone(&tx);
+        let ipc_tx = Rc::clone(&tx);
 
         let view = CONTEXT
             .with_borrow_mut(|context| {
@@ -66,6 +80,12 @@ impl WryEngine {
                     })
                     .with_document_title_changed_handler(move |title| {
                         title_tx(EngineEvent::TitleChanged(title));
+                    })
+                    .with_initialization_script(SHORTCUT_SCRIPT)
+                    .with_ipc_handler(move |request| {
+                        if let Some(key) = request.body().strip_prefix("rbz-shortcut:") {
+                            ipc_tx(EngineEvent::Shortcut(key.to_string()));
+                        }
                     })
                     .with_new_window_req_handler(move |url, _features| {
                         window_tx(EngineEvent::NewWindowRequested(url));

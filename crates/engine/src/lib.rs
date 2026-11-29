@@ -30,6 +30,8 @@ pub enum EngineEvent {
     TitleChanged(String),
     /// The page asked to open a link in a new window (for example `target="_blank"`).
     NewWindowRequested(String),
+    /// A browser shortcut (Ctrl/Cmd + key) pressed while the page had focus.
+    Shortcut(String),
 }
 
 /// What the shell can ask any engine backend to do.

@@ -172,6 +172,174 @@ fn parse(text: &str) -> Vec<Entry> {
     entries
 }
 
+/// One row of the address bar dropdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Suggestion {
+    /// A past web search, by what was typed.
+    Search(String),
+    /// A page from history.
+    Page { url: String, title: String },
+}
+
+/// The search terms of a Google search URL, if it is one.
+pub fn search_terms(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let (host, path) = rest.split_once('/')?;
+    if !host.ends_with("google.com") || !path.starts_with("search?") {
+        return None;
+    }
+    let query = path.split_once('?')?.1.split('#').next()?;
+    let value = query.split('&').find_map(|pair| pair.strip_prefix("q="))?;
+    let terms = decode_query(value);
+    (!terms.trim().is_empty()).then_some(terms)
+}
+
+fn decode_query(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => match u8::from_str_radix(&value[i + 1..i + 3], 16) {
+                Ok(byte) => {
+                    out.push(byte);
+                    i += 2;
+                }
+                Err(_) => out.push(b'%'),
+            },
+            byte => out.push(byte),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A URL without its scheme and `www.`, as shown when autofilling.
+pub fn bare(url: &str) -> &str {
+    url.trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("www.")
+}
+
+impl History {
+    /// Inline completion for the address bar, like other browsers: when what
+    /// was typed starts a site you visit, returns the completed text (the
+    /// site's host, or the full address once you type past the host) and
+    /// the URL to open. Prefers the most visited match.
+    pub fn autofill(&self, typed: &str) -> Option<(String, String)> {
+        use std::collections::HashMap;
+
+        if typed.is_empty() || typed.contains(char::is_whitespace) || typed.contains("://") {
+            return None;
+        }
+        let lower = typed.to_lowercase();
+        let mut hosts: HashMap<String, (usize, String)> = HashMap::new();
+        let mut full: HashMap<&str, usize> = HashMap::new();
+        for entry in &self.entries {
+            if search_terms(&entry.url).is_some() {
+                continue;
+            }
+            let bare_url = bare(&entry.url);
+            let host = bare_url.split(['/', '?', '#']).next().unwrap_or(bare_url);
+            if host.to_lowercase().starts_with(&lower) {
+                let scheme = if entry.url.starts_with("http://") {
+                    "http"
+                } else {
+                    "https"
+                };
+                let full_host = entry.url.split(['/', '?', '#']).nth(2).unwrap_or(host);
+                let slot = hosts
+                    .entry(host.to_lowercase())
+                    .or_insert((0, format!("{scheme}://{full_host}/")));
+                slot.0 += 1;
+            } else if bare_url.to_lowercase().starts_with(&lower) {
+                *full.entry(entry.url.as_str()).or_insert(0) += 1;
+            }
+        }
+        if let Some((host, (_, url))) = hosts
+            .into_iter()
+            .max_by_key(|(h, (n, _))| (*n, std::cmp::Reverse(h.len())))
+        {
+            return Some((host, url));
+        }
+        full.into_iter()
+            .max_by_key(|(_, n)| *n)
+            .map(|(url, _)| (bare(url).to_lowercase(), url.to_string()))
+    }
+
+    /// Suggestions for what has been typed so far: past searches and pages
+    /// that match, ranked by how often and how recently they were used.
+    /// With nothing typed, the most-used ones are suggested.
+    pub fn suggest(&self, typed: &str, limit: usize) -> Vec<Suggestion> {
+        use std::collections::HashMap;
+
+        let typed = typed.trim().to_lowercase();
+        let now = now();
+        // Frecency: each visit is worth more the more recent it is.
+        let weight = |time: u64| {
+            let days = now.saturating_sub(time) / 86_400;
+            match days {
+                0..=3 => 100,
+                4..=14 => 70,
+                15..=31 => 50,
+                32..=90 => 30,
+                _ => 10,
+            }
+        };
+
+        let mut searches: HashMap<String, (u64, String)> = HashMap::new();
+        let mut pages: HashMap<&str, (u64, &str)> = HashMap::new();
+        for entry in &self.entries {
+            let score = weight(entry.time);
+            if let Some(terms) = search_terms(&entry.url) {
+                let slot = searches.entry(terms.to_lowercase()).or_insert((0, terms));
+                slot.0 += score;
+            } else {
+                let slot = pages.entry(entry.url.as_str()).or_insert((0, ""));
+                slot.0 += score;
+                if !entry.title.is_empty() {
+                    slot.1 = entry.title.as_str();
+                }
+            }
+        }
+
+        let mut ranked: Vec<(u64, Suggestion)> = Vec::new();
+        for (key, (score, terms)) in searches {
+            if typed.is_empty() || key.contains(&typed) {
+                let bonus = if key.starts_with(&typed) { 2 } else { 1 };
+                ranked.push((score * bonus, Suggestion::Search(terms)));
+            }
+        }
+        for (url, (score, title)) in pages {
+            let bare = url
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .trim_start_matches("www.");
+            let lower_url = url.to_lowercase();
+            if typed.is_empty()
+                || lower_url.contains(&typed)
+                || title.to_lowercase().contains(&typed)
+            {
+                let bonus = if bare.to_lowercase().starts_with(&typed) {
+                    3
+                } else {
+                    1
+                };
+                ranked.push((
+                    score * bonus,
+                    Suggestion::Page {
+                        url: url.to_string(),
+                        title: title.to_string(),
+                    },
+                ));
+            }
+        }
+        ranked.sort_by_key(|b| std::cmp::Reverse(b.0));
+        ranked.into_iter().take(limit).map(|(_, s)| s).collect()
+    }
+}
+
 /// Readable relative time for the history list.
 pub fn ago(time: u64) -> String {
     let secs = now().saturating_sub(time);
@@ -225,6 +393,69 @@ mod tests {
         assert_eq!(entries[0].title, "A");
         assert_eq!(entries[1].title, "B2");
         assert_eq!(parse(&serialize(&entries)), entries);
+    }
+
+    #[test]
+    fn reads_google_search_terms() {
+        assert_eq!(
+            search_terms("https://www.google.com/search?q=rust+browser&sca=1").as_deref(),
+            Some("rust browser")
+        );
+        assert_eq!(
+            search_terms("https://www.google.com/search?q=c%2B%2B").as_deref(),
+            Some("c++")
+        );
+        assert_eq!(search_terms("https://www.google.com/maps"), None);
+        assert_eq!(search_terms("https://example.com/search?q=x"), None);
+    }
+
+    #[test]
+    fn suggests_frequent_matches_first() {
+        let mut h = memory();
+        h.record_visit("https://www.youtube.com/", "YouTube");
+        h.record_visit("https://example.com/", "Example");
+        h.record_visit("https://www.youtube.com/watch?v=1", "Video");
+        h.record_visit("https://www.youtube.com/", "YouTube");
+        h.record_visit("https://www.google.com/search?q=rust+lang", "");
+        h.record_visit("https://www.google.com/search?q=rust+browser", "");
+        h.record_visit("https://www.google.com/search?q=rust+lang", "");
+
+        let you = h.suggest("you", 5);
+        assert_eq!(
+            you[0],
+            Suggestion::Page {
+                url: "https://www.youtube.com/".into(),
+                title: "YouTube".into()
+            }
+        );
+        assert!(
+            !you.iter()
+                .any(|s| matches!(s, Suggestion::Page { url, .. } if url.contains("example")))
+        );
+
+        let rust = h.suggest("rust", 5);
+        assert_eq!(rust[0], Suggestion::Search("rust lang".into()));
+        assert!(rust.contains(&Suggestion::Search("rust browser".into())));
+    }
+
+    #[test]
+    fn autofills_frequent_sites() {
+        let mut h = memory();
+        h.record_visit("https://www.youtube.com/", "YouTube");
+        h.record_visit("https://www.youtube.com/watch?v=1", "Video");
+        h.record_visit("https://yourdomain.example/", "Other");
+        h.record_visit("https://www.google.com/search?q=youtube", "");
+
+        let (shown, url) = h.autofill("you").unwrap();
+        assert_eq!(shown, "youtube.com");
+        assert_eq!(url, "https://www.youtube.com/");
+
+        let (shown, url) = h.autofill("youtube.com/wa").unwrap();
+        assert_eq!(shown, "youtube.com/watch?v=1");
+        assert_eq!(url, "https://www.youtube.com/watch?v=1");
+
+        assert_eq!(h.autofill("rust lang"), None);
+        assert_eq!(h.autofill("zzz"), None);
     }
 
     #[test]
