@@ -7,6 +7,8 @@
 // Release builds on Windows open without a console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod pins;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -16,7 +18,7 @@ use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded
 use iced::futures::{Stream, StreamExt};
 use iced::keyboard::{self, key};
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, row, scrollable, text, text_input};
+use iced::widget::{button, column, container, mouse_area, row, scrollable, text, text_input};
 use iced::window::{self, Window};
 use iced::{
     Background, Border, Color, Element, Event, Length, Size, Subscription, Task, Theme, mouse,
@@ -109,6 +111,9 @@ struct Tab {
     title: String,
     url: String,
     loading: bool,
+    /// Pinned tabs sit at the top, are never closed or unloaded
+    /// automatically, and come back after a restart.
+    pinned: bool,
     /// When the tab was last selected, for unloading the oldest ones.
     last_active: u64,
 }
@@ -135,6 +140,8 @@ struct Browser {
     clock: u64,
     address: String,
     error: Option<String>,
+    /// The tab whose right-click menu is open.
+    menu: Option<TabId>,
 }
 
 #[derive(Debug, Clone)]
@@ -151,6 +158,13 @@ enum Message {
     SelectTab(TabId),
     CloseTab(TabId),
     CloseActiveTab,
+    /// The − / ✕ button on a tab: unloads a loaded tab, closes an unloaded one.
+    TabButton(TabId),
+    UnloadTab(TabId),
+    TogglePin(TabId),
+    ReloadTab(TabId),
+    OpenMenu(TabId),
+    CloseMenu,
     FocusAddress,
     ChromeClicked,
     Engine(TabId, EngineEvent),
@@ -163,7 +177,14 @@ impl Browser {
             size: INITIAL_SIZE,
             ..Self::default()
         };
-        browser.add_tab(HOME_URL.to_string());
+        for pin in pins::load() {
+            let id = browser.add_tab(pin.url);
+            if let Some(tab) = browser.tab_mut(id) {
+                tab.title = pin.title;
+                tab.pinned = true;
+            }
+        }
+        browser.active = browser.add_tab(HOME_URL.to_string());
         (browser, window::oldest().map(Message::WindowReady))
     }
 
@@ -200,6 +221,7 @@ impl Browser {
             title: String::new(),
             url,
             loading: false,
+            pinned: false,
             last_active: 0,
         });
         id
@@ -255,11 +277,17 @@ impl Browser {
     /// Drops the webviews of the least recently used background tabs.
     fn unload_old_tabs(&mut self) {
         ENGINES.with_borrow_mut(|engines| {
-            while engines.len() > MAX_LIVE_TABS {
+            let pinned_live = |engines: &HashMap<TabId, WryEngine>| {
+                self.tabs
+                    .iter()
+                    .filter(|t| t.pinned && engines.contains_key(&t.id))
+                    .count()
+            };
+            while engines.len() - pinned_live(engines) > MAX_LIVE_TABS {
                 let oldest = self
                     .tabs
                     .iter()
-                    .filter(|t| t.id != self.active && engines.contains_key(&t.id))
+                    .filter(|t| t.id != self.active && !t.pinned && engines.contains_key(&t.id))
                     .min_by_key(|t| t.last_active)
                     .map(|t| t.id);
                 match oldest {
@@ -272,10 +300,55 @@ impl Browser {
         });
     }
 
+    fn is_loaded(id: TabId) -> bool {
+        ENGINES.with_borrow(|engines| engines.contains_key(&id))
+    }
+
+    /// Frees a tab's webview but keeps the tab, like Zen's "Unload".
+    fn unload_tab(&mut self, id: TabId) -> Task<Message> {
+        ENGINES.with_borrow_mut(|engines| engines.remove(&id));
+        if let Some(tab) = self.tab_mut(id) {
+            tab.loading = false;
+        }
+        if id != self.active {
+            return Task::none();
+        }
+        // Move to the nearest loaded tab, so the page area is not left empty.
+        let index = self.tabs.iter().position(|t| t.id == id).unwrap_or(0);
+        let next = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.id != id && Self::is_loaded(t.id))
+            .min_by_key(|(i, _)| i.abs_diff(index))
+            .map(|(_, t)| t.id);
+        match next {
+            Some(next) => self.activate(next),
+            None => Task::none(),
+        }
+    }
+
+    fn save_pins(&self) {
+        let pins: Vec<pins::Pin> = self
+            .tabs
+            .iter()
+            .filter(|t| t.pinned)
+            .map(|t| pins::Pin {
+                url: t.url.clone(),
+                title: t.title.clone(),
+            })
+            .collect();
+        pins::save(&pins);
+    }
+
     fn close_tab(&mut self, id: TabId) -> Task<Message> {
         let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
             return Task::none();
         };
+        if self.tabs[index].pinned {
+            // Pinned tabs stay; closing one only unloads it.
+            return self.unload_tab(id);
+        }
         self.tabs.remove(index);
         ENGINES.with_borrow_mut(|engines| engines.remove(&id));
 
@@ -350,8 +423,50 @@ impl Browser {
                 self.address.clear();
                 return task.chain(iced::widget::operation::focus(ADDRESS_ID));
             }
-            Message::SelectTab(id) => return self.activate(id),
-            Message::CloseTab(id) => return self.close_tab(id),
+            Message::SelectTab(id) => {
+                self.menu = None;
+                return self.activate(id);
+            }
+            Message::TabButton(id) => {
+                return if Self::is_loaded(id) {
+                    self.unload_tab(id)
+                } else {
+                    self.close_tab(id)
+                };
+            }
+            Message::UnloadTab(id) => {
+                self.menu = None;
+                return self.unload_tab(id);
+            }
+            Message::TogglePin(id) => {
+                self.menu = None;
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.pinned = !tab.pinned;
+                }
+                // Keep pinned tabs together at the top, in pin order.
+                self.tabs.sort_by_key(|t| !t.pinned);
+                self.save_pins();
+            }
+            Message::ReloadTab(id) => {
+                self.menu = None;
+                if Self::is_loaded(id) {
+                    with_engine(id, |e| e.reload());
+                } else {
+                    return self.activate(id);
+                }
+            }
+            Message::OpenMenu(id) => {
+                self.menu = if self.menu == Some(id) {
+                    None
+                } else {
+                    Some(id)
+                };
+            }
+            Message::CloseMenu => self.menu = None,
+            Message::CloseTab(id) => {
+                self.menu = None;
+                return self.close_tab(id);
+            }
             Message::CloseActiveTab => return self.close_tab(self.active),
             Message::FocusAddress => {
                 with_engine(self.active, |e| e.focus_parent());
@@ -381,7 +496,12 @@ impl Browser {
                     self.address = url;
                 }
             }
-            EngineEvent::TitleChanged(title) => tab.title = title,
+            EngineEvent::TitleChanged(title) => {
+                tab.title = title;
+                if tab.pinned {
+                    self.save_pins();
+                }
+            }
             EngineEvent::NewWindowRequested(url) => return self.open_tab(url),
         }
         Task::none()
@@ -413,7 +533,22 @@ impl Browser {
             .on_press(Message::NewTab)
             .style(|_, status| tab_style(false, status));
 
-        let tabs = column(self.tabs.iter().map(|tab| self.tab_row(tab))).spacing(2);
+        let mut tabs = column![].spacing(2);
+        let pinned_count = self.tabs.iter().filter(|t| t.pinned).count();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if pinned_count > 0 && i == pinned_count {
+                tabs = tabs.push(
+                    container(text(""))
+                        .height(1)
+                        .width(Length::Fill)
+                        .style(|_| container::background(FIELD_BG)),
+                );
+            }
+            tabs = tabs.push(self.tab_row(tab));
+            if self.menu == Some(tab.id) {
+                tabs = tabs.push(self.tab_menu(tab));
+            }
+        }
 
         let mut sidebar = column![nav, address, new_tab, scrollable(tabs).height(Length::Fill)]
             .spacing(8)
@@ -433,27 +568,81 @@ impl Browser {
 
     fn tab_row<'a>(&self, tab: &'a Tab) -> Element<'a, Message> {
         let active = tab.id == self.active;
+        let loaded = Self::is_loaded(tab.id);
         let label = text(tab.label())
             .size(13)
             .wrapping(Wrapping::None)
-            .width(Length::Fill);
-        let close = button(text("\u{2715}").size(11).center())
-            .width(22)
-            .height(22)
-            .padding(0)
-            .on_press(Message::CloseTab(tab.id))
-            .style(|_, status| flat_style(status));
+            .width(Length::Fill)
+            .color(if loaded || active { TEXT } else { DIM_TEXT });
 
-        button(
-            row![container(label).clip(true).width(Length::Fill), close]
-                .spacing(4)
-                .align_y(iced::Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([5, 10])
-        .on_press(Message::SelectTab(tab.id))
-        .style(move |_, status| tab_style(active, status))
-        .into()
+        let mut content = row![container(label).clip(true).width(Length::Fill)]
+            .spacing(4)
+            .align_y(iced::Alignment::Center);
+        // − unloads a loaded tab; once unloaded it becomes ✕, which closes it.
+        // Pinned tabs never show ✕: unpin them first to close them.
+        let symbol = if loaded {
+            Some("\u{2212}")
+        } else if !tab.pinned {
+            Some("\u{2715}")
+        } else {
+            None
+        };
+        if let Some(symbol) = symbol {
+            content = content.push(
+                button(text(symbol).size(12).center())
+                    .width(22)
+                    .height(22)
+                    .padding(0)
+                    .on_press(Message::TabButton(tab.id))
+                    .style(|_, status| flat_style(status)),
+            );
+        }
+
+        let row = button(content)
+            .width(Length::Fill)
+            .padding([5, 10])
+            .on_press(Message::SelectTab(tab.id))
+            .style(move |_, status| tab_style(active, status));
+        mouse_area(row)
+            .on_right_press(Message::OpenMenu(tab.id))
+            .into()
+    }
+
+    /// The right-click menu, shown inline under its tab so it never ends up
+    /// behind the page (the webview is drawn above the chrome).
+    fn tab_menu<'a>(&self, tab: &'a Tab) -> Element<'a, Message> {
+        let loaded = Self::is_loaded(tab.id);
+        let item = |label: &'a str, message: Message| {
+            button(text(label).size(13))
+                .width(Length::Fill)
+                .padding([5, 10])
+                .on_press(message)
+                .style(|_, status| tab_style(false, status))
+        };
+        let mut items = column![].spacing(1);
+        items = items.push(item(
+            if loaded { "Reload" } else { "Load" },
+            Message::ReloadTab(tab.id),
+        ));
+        if loaded {
+            items = items.push(item("Unload", Message::UnloadTab(tab.id)));
+        }
+        items = items.push(item(
+            if tab.pinned { "Unpin tab" } else { "Pin tab" },
+            Message::TogglePin(tab.id),
+        ));
+        if !tab.pinned {
+            items = items.push(item("Close tab", Message::CloseTab(tab.id)));
+        }
+        container(items)
+            .padding(4)
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(MENU_BG)),
+                border: Border::default().rounded(8),
+                ..container::Style::default()
+            })
+            .into()
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -470,6 +659,10 @@ impl Browser {
             Subscription::run(engine_events),
             iced::event::listen_with(|event, _status, _window| match event {
                 Event::Mouse(mouse::Event::ButtonPressed(_)) => Some(Message::ChromeClicked),
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(key::Named::Escape),
+                    ..
+                }) => Some(Message::CloseMenu),
                 Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
                     if modifiers.command() =>
                 {
@@ -498,6 +691,8 @@ const FIELD_BG: Color = Color::from_rgb(0.18, 0.18, 0.21);
 const HOVER_BG: Color = Color::from_rgb(0.16, 0.16, 0.19);
 const ACTIVE_BG: Color = Color::from_rgb(0.23, 0.23, 0.27);
 const TEXT: Color = Color::from_rgb(0.88, 0.88, 0.92);
+const DIM_TEXT: Color = Color::from_rgb(0.55, 0.55, 0.6);
+const MENU_BG: Color = Color::from_rgb(0.15, 0.15, 0.18);
 const ACCENT: Color = Color::from_rgb(0.55, 0.45, 0.95);
 
 fn icon_button(label: &str, message: Message) -> Element<'_, Message> {
