@@ -1,4 +1,4 @@
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::rc::Rc;
 
 use raw_window_handle::HasWindowHandle;
 use wry::dpi::{LogicalPosition, LogicalSize};
@@ -10,14 +10,21 @@ use crate::{Bounds, Engine, EngineEvent};
 /// WebKitGTK on Linux, WKWebView on macOS and WebView2 on Windows.
 pub struct WryEngine {
     view: WebView,
-    events: Receiver<EngineEvent>,
 }
 
 impl WryEngine {
     /// Creates a webview as a child of `parent`, placed at `bounds`.
-    pub fn new<W: HasWindowHandle>(parent: &W, url: &str, bounds: Bounds) -> Result<Self, String> {
-        let (tx, events) = channel();
-        let title_tx: Sender<EngineEvent> = tx.clone();
+    ///
+    /// `on_event` is called on the UI thread whenever the page reports
+    /// something, so the shell only wakes up when there is news.
+    pub fn new<W: HasWindowHandle>(
+        parent: &W,
+        url: &str,
+        bounds: Bounds,
+        on_event: impl Fn(EngineEvent) + 'static,
+    ) -> Result<Self, String> {
+        let tx = Rc::new(on_event);
+        let title_tx = Rc::clone(&tx);
 
         let view = WebViewBuilder::new()
             .with_url(url)
@@ -28,15 +35,15 @@ impl WryEngine {
                     PageLoadEvent::Started => EngineEvent::LoadStarted(url),
                     PageLoadEvent::Finished => EngineEvent::LoadFinished(url),
                 };
-                let _ = tx.send(event);
+                tx(event);
             })
             .with_document_title_changed_handler(move |title| {
-                let _ = title_tx.send(EngineEvent::TitleChanged(title));
+                title_tx(EngineEvent::TitleChanged(title));
             })
             .build_as_child(parent)
             .map_err(|e| e.to_string())?;
 
-        Ok(Self { view, events })
+        Ok(Self { view })
     }
 }
 
@@ -78,9 +85,5 @@ impl Engine for WryEngine {
 
     fn current_url(&self) -> Option<String> {
         self.view.url().ok()
-    }
-
-    fn poll_events(&self) -> Vec<EngineEvent> {
-        self.events.try_iter().collect()
     }
 }

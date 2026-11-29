@@ -39,8 +39,6 @@ pub trait Engine {
     fn focus_parent(&self);
     fn set_bounds(&self, bounds: Bounds);
     fn current_url(&self) -> Option<String>;
-    /// Drains events the engine produced since the last call.
-    fn poll_events(&self) -> Vec<EngineEvent>;
 }
 
 /// Prepares the platform toolkit the engine needs. Call once on the main

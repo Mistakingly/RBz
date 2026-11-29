@@ -8,7 +8,11 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::cell::RefCell;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+
+use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use iced::futures::{Stream, StreamExt};
 
 use iced::widget::{button, column, container, row, text, text_input};
 use iced::window::{self, Window};
@@ -26,6 +30,31 @@ thread_local! {
     // Webviews are not `Send`, so they live on the main (UI) thread, which is
     // where iced runs both `update` and `window::run` callbacks.
     static ENGINE: RefCell<Option<WryEngine>> = const { RefCell::new(None) };
+}
+
+/// Engine events travel from webview callbacks to the iced runtime through
+/// this channel, so the UI only updates (and redraws) when something happens.
+struct EventChannel {
+    tx: UnboundedSender<EngineEvent>,
+    rx: Mutex<Option<UnboundedReceiver<EngineEvent>>>,
+}
+
+fn event_channel() -> &'static EventChannel {
+    static CHANNEL: OnceLock<EventChannel> = OnceLock::new();
+    CHANNEL.get_or_init(|| {
+        let (tx, rx) = unbounded();
+        EventChannel {
+            tx,
+            rx: Mutex::new(Some(rx)),
+        }
+    })
+}
+
+fn engine_events() -> impl Stream<Item = Message> {
+    let rx = event_channel().rx.lock().ok().and_then(|mut rx| rx.take());
+    iced::futures::stream::iter(rx)
+        .flatten()
+        .map(Message::Engine)
 }
 
 fn with_engine(f: impl FnOnce(&WryEngine)) {
@@ -85,7 +114,8 @@ enum Message {
     Forward,
     Reload,
     ChromeClicked,
-    Tick,
+    Engine(EngineEvent),
+    PumpPlatform,
 }
 
 impl Browser {
@@ -126,7 +156,10 @@ impl Browser {
                 let url = self.address.clone();
                 let bounds = self.page_bounds();
                 return window::run(id, move |window| {
-                    let engine = WryEngine::new(&Parent(window), &url, bounds)?;
+                    let tx = event_channel().tx.clone();
+                    let engine = WryEngine::new(&Parent(window), &url, bounds, move |event| {
+                        let _ = tx.unbounded_send(event);
+                    })?;
                     ENGINE.set(Some(engine));
                     Ok(())
                 })
@@ -161,14 +194,8 @@ impl Browser {
             Message::Back => with_engine(|e| e.back()),
             Message::Forward => with_engine(|e| e.forward()),
             Message::Reload => with_engine(|e| e.reload()),
-            Message::Tick => {
-                rbz_engine::pump_platform();
-                let mut events = Vec::new();
-                with_engine(|e| events = e.poll_events());
-                for event in events {
-                    self.apply(event);
-                }
-            }
+            Message::Engine(event) => self.apply(event),
+            Message::PumpPlatform => rbz_engine::pump_platform(),
         }
         Task::none()
     }
@@ -228,12 +255,18 @@ impl Browser {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        // Linux needs the GTK loop pumped for WebKitGTK; elsewhere a slower
-        // poll is enough to pick up title and URL changes.
-        let tick = if rbz_engine::NEEDS_PUMP { 16 } else { 100 };
+        // Only Linux needs a timer, to drive the GTK loop WebKitGTK runs on.
+        // On Windows and macOS the app sleeps until the user or the page does
+        // something, so an idle window uses no CPU.
+        let pump = if rbz_engine::NEEDS_PUMP {
+            iced::time::every(Duration::from_millis(16)).map(|_| Message::PumpPlatform)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
             window::resize_events().map(|(id, size)| Message::Resized(id, size)),
-            iced::time::every(Duration::from_millis(tick)).map(|_| Message::Tick),
+            Subscription::run(engine_events),
+            pump,
             iced::event::listen_with(|event, _status, _window| match event {
                 Event::Mouse(mouse::Event::ButtonPressed(_)) => Some(Message::ChromeClicked),
                 _ => None,

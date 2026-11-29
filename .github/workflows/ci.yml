@@ -64,8 +64,11 @@ jobs:
             -RedirectStandardOutput smoke/stdout.txt -RedirectStandardError smoke/stderr.txt
           Start-Sleep 15
           Shot "after-15s"
+          $p.Refresh(); $cpu1 = $p.TotalProcessorTime.TotalSeconds
           Start-Sleep 15
+          $p.Refresh(); $cpu2 = $p.TotalProcessorTime.TotalSeconds
           Shot "after-30s"
+          "idle CPU over 15 s: $([math]::Round($cpu2 - $cpu1, 2)) s (rbz.exe only, excludes WebView2 processes)"
           "responding: $($p.Responding) exited: $($p.HasExited)" | Out-File smoke/status.txt
           if (-not $p.HasExited) { Stop-Process $p -Force }
           Start-Sleep 2
