@@ -12,12 +12,14 @@ use std::time::Duration;
 
 use iced::widget::{button, column, container, row, text, text_input};
 use iced::window::{self, Window};
-use iced::{Element, Length, Size, Subscription, Task};
+use iced::{
+    Background, Border, Color, Element, Event, Length, Size, Subscription, Task, Theme, mouse,
+};
 use raw_window_handle::{HandleError, HasWindowHandle, WindowHandle};
 use rbz_engine::{Bounds, Engine, EngineEvent, WryEngine, normalize_input};
 
-const HOME_URL: &str = "https://duckduckgo.com";
-const TOOLBAR_HEIGHT: f32 = 44.0;
+const HOME_URL: &str = "https://www.google.com";
+const TOOLBAR_HEIGHT: f32 = 48.0;
 const INITIAL_SIZE: Size = Size::new(1200.0, 800.0);
 
 thread_local! {
@@ -44,6 +46,7 @@ fn main() -> iced::Result {
     iced::application(Browser::new, Browser::update, Browser::view)
         .title(Browser::title)
         .subscription(Browser::subscription)
+        .theme(Theme::Dark)
         .window_size(INITIAL_SIZE)
         .run()
 }
@@ -81,6 +84,7 @@ enum Message {
     Back,
     Forward,
     Reload,
+    ChromeClicked,
     Tick,
 }
 
@@ -139,8 +143,14 @@ impl Browser {
             Message::Go => {
                 let url = normalize_input(&self.address);
                 self.address = url.clone();
-                with_engine(|e| e.navigate(&url));
+                with_engine(|e| {
+                    e.navigate(&url);
+                    e.focus();
+                });
             }
+            // A click on the toolbar must pull keyboard focus back from the
+            // page; otherwise typing keeps going to the webview (Windows).
+            Message::ChromeClicked => with_engine(|e| e.focus_parent()),
             Message::Back => with_engine(|e| e.back()),
             Message::Forward => with_engine(|e| e.forward()),
             Message::Reload => with_engine(|e| e.reload()),
@@ -172,17 +182,29 @@ impl Browser {
 
     fn view(&self) -> Element<'_, Message> {
         let toolbar = row![
-            button("<").on_press(Message::Back),
-            button(">").on_press(Message::Forward),
-            button(if self.loading { "x" } else { "R" }).on_press(Message::Reload),
-            text_input("Search or enter address", &self.address)
+            nav_button("\u{2190}", Message::Back),
+            nav_button("\u{2192}", Message::Forward),
+            nav_button(
+                if self.loading { "\u{2715}" } else { "\u{21BB}" },
+                Message::Reload
+            ),
+            text_input("Search Google or type a URL", &self.address)
                 .on_input(Message::AddressChanged)
                 .on_submit(Message::Go)
-                .width(Length::Fill),
+                .padding([6, 12])
+                .size(14)
+                .width(Length::Fill)
+                .style(address_style),
         ]
-        .spacing(6)
-        .padding(6)
-        .height(TOOLBAR_HEIGHT);
+        .spacing(4)
+        .align_y(iced::Alignment::Center);
+
+        let toolbar = container(toolbar)
+            .padding([0, 8])
+            .height(TOOLBAR_HEIGHT)
+            .width(Length::Fill)
+            .align_y(iced::alignment::Vertical::Center)
+            .style(|_| container::background(TOOLBAR_BG));
 
         // The webview is a native surface drawn on top of this area.
         let page: Element<'_, Message> = match &self.error {
@@ -204,7 +226,47 @@ impl Browser {
         Subscription::batch([
             window::resize_events().map(|(id, size)| Message::Resized(id, size)),
             iced::time::every(Duration::from_millis(tick)).map(|_| Message::Tick),
+            iced::event::listen_with(|event, _status, _window| match event {
+                Event::Mouse(mouse::Event::ButtonPressed(_)) => Some(Message::ChromeClicked),
+                _ => None,
+            }),
         ])
+    }
+}
+
+const TOOLBAR_BG: Color = Color::from_rgb(0.11, 0.11, 0.13);
+const FIELD_BG: Color = Color::from_rgb(0.18, 0.18, 0.21);
+const ACCENT: Color = Color::from_rgb(0.55, 0.45, 0.95);
+
+fn nav_button(label: &str, message: Message) -> Element<'_, Message> {
+    button(text(label).size(16).center())
+        .width(34)
+        .height(32)
+        .on_press(message)
+        .style(|_, status| {
+            let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: hover.then_some(Background::Color(FIELD_BG)),
+                text_color: Color::from_rgb(0.85, 0.85, 0.9),
+                border: Border::default().rounded(8),
+                ..button::Style::default()
+            }
+        })
+        .into()
+}
+
+fn address_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let focused = matches!(status, text_input::Status::Focused { .. });
+    text_input::Style {
+        background: Background::Color(FIELD_BG),
+        border: Border {
+            radius: 8.0.into(),
+            width: 1.0,
+            color: if focused { ACCENT } else { FIELD_BG },
+        },
+        value: Color::from_rgb(0.92, 0.92, 0.95),
+        placeholder: Color::from_rgb(0.5, 0.5, 0.55),
+        ..text_input::default(theme, status)
     }
 }
 

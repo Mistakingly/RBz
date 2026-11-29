@@ -22,6 +22,7 @@ impl WryEngine {
         let view = WebViewBuilder::new()
             .with_url(url)
             .with_bounds(to_rect(bounds))
+            .with_focused(false)
             .with_on_page_load_handler(move |event, url| {
                 let event = match event {
                     PageLoadEvent::Started => EngineEvent::LoadStarted(url),
@@ -61,6 +62,14 @@ impl Engine for WryEngine {
 
     fn reload(&self) {
         let _ = self.view.reload();
+    }
+
+    fn focus(&self) {
+        let _ = self.view.focus();
+    }
+
+    fn focus_parent(&self) {
+        let _ = self.view.focus_parent();
     }
 
     fn set_bounds(&self, bounds: Bounds) {

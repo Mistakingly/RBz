@@ -1,5 +1,5 @@
 /// Search engine used when the address bar input is not a URL.
-const SEARCH_URL: &str = "https://duckduckgo.com/?q=";
+const SEARCH_URL: &str = "https://www.google.com/search?q=";
 
 /// Turns what the user typed into the address bar into a URL to load.
 ///
@@ -92,10 +92,16 @@ mod tests {
     fn searches_everything_else() {
         assert_eq!(
             normalize_input("rust browser"),
-            "https://duckduckgo.com/?q=rust+browser"
+            "https://www.google.com/search?q=rust+browser"
         );
-        assert_eq!(normalize_input("c++"), "https://duckduckgo.com/?q=c%2B%2B");
-        assert_eq!(normalize_input("hello"), "https://duckduckgo.com/?q=hello");
+        assert_eq!(
+            normalize_input("c++"),
+            "https://www.google.com/search?q=c%2B%2B"
+        );
+        assert_eq!(
+            normalize_input("hello"),
+            "https://www.google.com/search?q=hello"
+        );
     }
 
     #[test]

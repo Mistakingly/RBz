@@ -33,6 +33,10 @@ pub trait Engine {
     fn back(&self);
     fn forward(&self);
     fn reload(&self);
+    /// Gives keyboard focus to the page.
+    fn focus(&self);
+    /// Takes keyboard focus away from the page, back to the browser chrome.
+    fn focus_parent(&self);
     fn set_bounds(&self, bounds: Bounds);
     fn current_url(&self) -> Option<String>;
     /// Drains events the engine produced since the last call.

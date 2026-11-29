@@ -31,6 +31,6 @@ On a Linux Wayland session, RBz runs through XWayland, because wry can only embe
 
 ## Status
 
-Milestone 1 of the [plan](https://claude.ai/artifact/2Qm1y4MaS89cHiSBUyfDUA) gives you one window and one webview, plus an address bar with back, forward and reload. Text that isn't a URL becomes a DuckDuckGo search.
+Milestone 1 of the [plan](https://claude.ai/artifact/2Qm1y4MaS89cHiSBUyfDUA) gives you one window and one webview, plus an address bar with back, forward and reload. Text that is not a URL becomes a Google search.
 
 Next up is milestone 2: a vertical tab sidebar, pinned tabs, and unloading background tabs.
