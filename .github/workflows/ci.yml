@@ -66,8 +66,18 @@ jobs:
           Shot "after-15s"
           Start-Sleep 15
           Shot "after-30s"
-          "responding: $($p.Responding)" | Out-File smoke/status.txt
+          "responding: $($p.Responding) exited: $($p.HasExited)" | Out-File smoke/status.txt
           if (-not $p.HasExited) { Stop-Process $p -Force }
+          Start-Sleep 2
+          Get-Content smoke/status.txt, smoke/stderr.txt, smoke/stdout.txt
+          # Print a small copy of the last screenshot so it can be read from the job log.
+          $img = [System.Drawing.Image]::FromFile("$PWD/smoke/after-30s.png")
+          $small = New-Object System.Drawing.Bitmap $img, 640, ([int](640 * $img.Height / $img.Width))
+          $ms = New-Object System.IO.MemoryStream
+          $small.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+          "SCREENSHOT-BASE64-BEGIN"
+          [Convert]::ToBase64String($ms.ToArray())
+          "SCREENSHOT-BASE64-END"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
