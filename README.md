@@ -35,7 +35,7 @@ RBz now has a Zen-style vertical sidebar with back, forward and reload buttons, 
 
 The address bar and the Ctrl+T bar work like a normal browser's. They autofill sites you visit often as you type ("you" becomes "youtube.com"), and a dropdown lists matching pages and past Google searches, ranked by how often and how recently you used them. Use the arrow keys and Enter, or click, to pick one.
 
-Tabs work the Zen way: the button on a loaded tab is **−** and unloads it, keeping the tab but freeing its memory. An unloaded tab is dimmed and its button becomes **✕**, which closes it. Right-click a tab for Reload, Unload, Pin/Unpin and Close. Pinned tabs sit at the top and are never closed or unloaded automatically.
+Tabs work the Zen way. Pinned tabs sit in a grid of site icons at the top of the sidebar and always stay there: hover a loaded one and press **−** to unload it (it dims and frees its memory, and reloads when you click it). Below the divider are your other tabs, each with a **✕** that closes it; **Clear** closes all of them at once. Right-click a tab for Reload, Unload (pinned tabs), Pin/Unpin and Close. Site icons are fetched once and cached.
 
 Your open tabs come back when you restart RBz, and the pages you visit are saved to history. Click **History** in the sidebar (or press Ctrl+H) to search it, reopen a page or clear it. Sign-ins, cookies and site data are kept in one profile folder (`%LOCALAPPDATA%\RBz\Profile` on Windows), so they survive restarts and new downloads of the exe.
 

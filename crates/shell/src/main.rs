@@ -7,6 +7,7 @@
 // Release builds on Windows open without a console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod favicon;
 mod history;
 mod omnibox;
 mod session;
@@ -38,6 +39,9 @@ const INITIAL_SIZE: Size = Size::new(1280.0, 800.0);
 /// Webviews kept alive at once. Older background tabs are unloaded and
 /// reload from their URL when selected again.
 const MAX_LIVE_TABS: usize = 5;
+/// Pinned tiles per row, and their height.
+const PIN_COLUMNS: usize = 3;
+const PIN_TILE_HEIGHT: f32 = 44.0;
 const ADDRESS_ID: &str = "address";
 const COMMAND_ID: &str = "command";
 /// Window and taskbar icon: 64x64 raw RGBA made from assets/icon.png.
@@ -179,6 +183,11 @@ struct Browser {
     /// A picture of the page shown dimmed behind the command bar, since the
     /// real page has to be hidden for the bar to be drawn over it.
     snapshot: Option<iced::widget::image::Handle>,
+    /// Site icons by host, and the hosts already asked for.
+    favicons: HashMap<String, iced::widget::image::Handle>,
+    favicon_requested: std::collections::HashSet<String>,
+    /// The pinned tile under the mouse, which shows its − button.
+    hovered_pin: Option<TabId>,
 }
 
 #[derive(Debug, Clone)]
@@ -219,6 +228,10 @@ enum Message {
     },
     Noop,
     ChromeClicked,
+    Favicon(String, Option<Vec<u8>>),
+    /// Closes every tab that isn't pinned, like Zen's Clear.
+    ClearTabs,
+    HoverPin(Option<TabId>),
     Engine(TabId, EngineEvent),
     PumpPlatform,
 }
@@ -417,6 +430,29 @@ impl Browser {
         session::save(&tabs);
     }
 
+    fn clear_tabs(&mut self) -> Task<Message> {
+        self.menu = None;
+        let active_cleared = self.tabs.iter().any(|t| t.id == self.active && !t.pinned);
+        let cleared: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.pinned)
+            .map(|t| t.id)
+            .collect();
+        ENGINES.with_borrow_mut(|engines| {
+            for id in &cleared {
+                engines.remove(id);
+            }
+        });
+        self.tabs.retain(|t| t.pinned);
+        self.save_session();
+        match self.tabs.first().map(|t| t.id) {
+            None => self.open_tab(HOME_URL.to_string()),
+            Some(first) if active_cleared => self.activate(first),
+            Some(_) => Task::none(),
+        }
+    }
+
     fn close_tab(&mut self, id: TabId) -> Task<Message> {
         let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
             return Task::none();
@@ -440,6 +476,37 @@ impl Browser {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        let icons = self.request_favicons();
+        Task::batch([task, icons])
+    }
+
+    /// Starts fetching icons for sites that tabs show and that have none yet.
+    fn request_favicons(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for tab in &self.tabs {
+            let site = site(&tab.url);
+            if site.is_empty() || !self.favicon_requested.insert(site.to_string()) {
+                continue;
+            }
+            let site = site.to_string();
+            tasks.push(Task::perform(
+                {
+                    let site = site.clone();
+                    // Fetching runs curl, so keep it off the UI thread.
+                    let (tx, rx) = iced::futures::channel::oneshot::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(favicon::get(&site));
+                    });
+                    async move { rx.await.ok().flatten() }
+                },
+                move |bytes| Message::Favicon(site.clone(), bytes),
+            ));
+        }
+        Task::batch(tasks)
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::WindowReady(None) => {
                 self.error = Some("no window to attach the webview to".into());
@@ -558,7 +625,8 @@ impl Browser {
                 return self.activate(id);
             }
             Message::TabButton(id) => {
-                return if Self::is_loaded(id) {
+                let pinned = self.tabs.iter().any(|t| t.id == id && t.pinned);
+                return if pinned {
                     self.unload_tab(id)
                 } else {
                     self.close_tab(id)
@@ -643,6 +711,14 @@ impl Browser {
                 }
             }
             Message::AddressFocused(false) => self.editing = None,
+            Message::Favicon(site, bytes) => {
+                if let Some(bytes) = bytes {
+                    self.favicons
+                        .insert(site, iced::widget::image::Handle::from_bytes(bytes));
+                }
+            }
+            Message::HoverPin(id) => self.hovered_pin = id,
+            Message::ClearTabs => return self.clear_tabs(),
             Message::Engine(id, event) => return self.apply(id, event),
             Message::PumpPlatform => rbz_engine::pump_platform(),
         }
@@ -769,31 +845,70 @@ impl Browser {
             .size(13)
             .style(address_style);
 
-        let new_tab = button(text("+  New tab").size(13))
-            .width(Length::Fill)
-            .padding([7, 10])
-            .on_press(Message::NewTab)
-            .style(|_, status| tab_style(false, status));
-        let history_button = button(text("History").size(13))
-            .padding([7, 10])
+        let history_button = button(text("History").size(12))
+            .padding([5, 8])
             .on_press(Message::ToggleHistory)
             .style({
                 let open = self.show_history;
                 move |_, status| tab_style(open, status)
             });
-        let actions = row![new_tab, history_button].spacing(4);
+        let nav = row![nav, iced::widget::space::horizontal(), history_button]
+            .align_y(iced::Alignment::Center);
 
+        // Pinned tabs: a grid of site tiles, like Zen's essentials.
         let mut tabs = column![].spacing(2);
-        let pinned_count = self.tabs.iter().filter(|t| t.pinned).count();
-        for (i, tab) in self.tabs.iter().enumerate() {
-            if pinned_count > 0 && i == pinned_count {
-                tabs = tabs.push(
-                    container(text(""))
-                        .height(1)
-                        .width(Length::Fill)
-                        .style(|_| container::background(FIELD_BG)),
-                );
+        let pinned: Vec<&Tab> = self.tabs.iter().filter(|t| t.pinned).collect();
+        if !pinned.is_empty() {
+            let mut grid = column![].spacing(6);
+            for chunk in pinned.chunks(PIN_COLUMNS) {
+                let mut line = row![].spacing(6);
+                for tab in chunk {
+                    line = line.push(self.pin_tile(tab));
+                }
+                for _ in chunk.len()..PIN_COLUMNS {
+                    line = line.push(iced::widget::space::horizontal());
+                }
+                grid = grid.push(line);
             }
+            tabs = tabs.push(container(grid).padding([4, 0]));
+            if let Some(tab) = pinned.iter().find(|t| self.menu == Some(t.id)) {
+                tabs = tabs.push(self.tab_menu(tab));
+            }
+        }
+
+        // A divider with Clear (closes the unpinned tabs), then New Tab.
+        let has_unpinned = self.tabs.iter().any(|t| !t.pinned);
+        let divider = container(text(""))
+            .height(1)
+            .width(Length::Fill)
+            .style(|_| container::background(FIELD_BG));
+        let mut separator = row![divider].spacing(6).align_y(iced::Alignment::Center);
+        if has_unpinned {
+            separator = separator.push(
+                button(text("Clear").size(11).color(DIM_TEXT))
+                    .padding([2, 6])
+                    .on_press(Message::ClearTabs)
+                    .style(|_, status| flat_style(status)),
+            );
+        }
+        tabs = tabs.push(container(separator).padding([4, 4]));
+        tabs = tabs.push(
+            button(
+                row![
+                    container(text("+").size(16).color(DIM_TEXT))
+                        .width(16)
+                        .center_x(16),
+                    text("New Tab").size(13).color(DIM_TEXT)
+                ]
+                .spacing(10)
+                .align_y(iced::Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([6, 10])
+            .on_press(Message::NewTab)
+            .style(|_, status| tab_style(false, status)),
+        );
+        for tab in self.tabs.iter().filter(|t| !t.pinned) {
             tabs = tabs.push(self.tab_row(tab));
             if self.menu == Some(tab.id) {
                 tabs = tabs.push(self.tab_menu(tab));
@@ -811,7 +926,7 @@ impl Browser {
         {
             top = top.push(suggestion_list(editing, false, 12));
         }
-        let mut sidebar = column![nav, top, actions, list]
+        let mut sidebar = column![nav, top, list]
             .spacing(8)
             .padding([PAGE_MARGIN, 8.0])
             .width(SIDEBAR_WIDTH);
@@ -901,17 +1016,18 @@ impl Browser {
             .width(Length::Fill)
             .color(if loaded || active { TEXT } else { DIM_TEXT });
 
-        let mut content = row![container(label).clip(true).width(Length::Fill)]
-            .spacing(4)
-            .align_y(iced::Alignment::Center);
-        // − unloads a loaded tab; once unloaded it becomes ✕, which closes it.
-        // Pinned tabs never show ✕: unpin them first to close them.
-        let symbol = if loaded {
-            Some("\u{2212}")
-        } else if !tab.pinned {
-            Some("\u{2715}")
-        } else {
-            None
+        let mut content = row![
+            self.favicon(&tab.url, 16.0, loaded || active),
+            container(label).clip(true).width(Length::Fill)
+        ]
+        .spacing(10)
+        .align_y(iced::Alignment::Center);
+        // Pinned tabs show − to unload them (they always stay in the list);
+        // other tabs show ✕, which closes them.
+        let symbol = match (tab.pinned, loaded) {
+            (true, true) => Some("\u{2212}"),
+            (true, false) => None,
+            (false, _) => Some("\u{2715}"),
         };
         if let Some(symbol) = symbol {
             content = content.push(
@@ -931,6 +1047,74 @@ impl Browser {
             .style(move |_, status| tab_style(active, status));
         mouse_area(row)
             .on_right_press(Message::OpenMenu(tab.id))
+            .into()
+    }
+
+    /// A pinned tab as a square tile with its site icon. A loaded tile shows
+    /// − on hover, which unloads it; unloaded tiles are dimmed.
+    fn pin_tile<'a>(&self, tab: &'a Tab) -> Element<'a, Message> {
+        let active = tab.id == self.active;
+        let loaded = Self::is_loaded(tab.id);
+        let tile = button(
+            container(self.favicon(&tab.url, 22.0, loaded || active))
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(PIN_TILE_HEIGHT)
+        .padding(0)
+        .on_press(Message::SelectTab(tab.id))
+        .style(move |_, status| pin_style(active, status));
+        let mut layers = stack![tile].width(Length::Fill);
+        if loaded && self.hovered_pin == Some(tab.id) {
+            layers = layers.push(
+                container(
+                    button(text("\u{2212}").size(11).center())
+                        .width(18)
+                        .height(18)
+                        .padding(0)
+                        .on_press(Message::TabButton(tab.id))
+                        .style(|_, status| flat_style(status)),
+                )
+                .align_right(Length::Fill)
+                .padding(3),
+            );
+        }
+        mouse_area(layers)
+            .on_enter(Message::HoverPin(Some(tab.id)))
+            .on_exit(Message::HoverPin(None))
+            .on_right_press(Message::OpenMenu(tab.id))
+            .into()
+    }
+
+    /// The site icon for `url`, or its first letter until the icon arrives.
+    fn favicon(&self, url: &str, size: f32, bright: bool) -> Element<'static, Message> {
+        let site = site(url);
+        let opacity: f32 = if bright { 1.0 } else { 0.45 };
+        if let Some(handle) = self.favicons.get(site) {
+            return iced::widget::image(handle.clone())
+                .width(size)
+                .height(size)
+                .opacity(opacity)
+                .into();
+        }
+        let letter = site
+            .trim_start_matches("www.")
+            .chars()
+            .next()
+            .map(|c| c.to_ascii_uppercase().to_string())
+            .unwrap_or_default();
+        let color = if bright { TEXT } else { DIM_TEXT };
+        container(text(letter).size(size * 0.6).color(color))
+            .width(size)
+            .height(size)
+            .center_x(size)
+            .center_y(size)
+            .style(|_| container::Style {
+                background: Some(Background::Color(FIELD_BG)),
+                border: Border::default().rounded(4),
+                ..container::Style::default()
+            })
             .into()
     }
 
@@ -1018,7 +1202,7 @@ impl Browser {
             if loaded { "Reload" } else { "Load" },
             Message::ReloadTab(tab.id),
         ));
-        if loaded {
+        if loaded && tab.pinned {
             items = items.push(item("Unload", Message::UnloadTab(tab.id)));
         }
         items = items.push(item(
@@ -1119,6 +1303,16 @@ fn suggestion_list(omnibox: &omnibox::Omnibox, new_tab: bool, size: u32) -> Elem
 }
 
 /// The host part of a URL, for compact display.
+/// The host a tab's icon is looked up by (empty for non-web pages).
+fn site(url: &str) -> &str {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let host = host(url);
+        host.split(':').next().unwrap_or(host)
+    } else {
+        ""
+    }
+}
+
 fn host(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     rest.split(['/', '?', '#']).next().unwrap_or(rest)
@@ -1153,6 +1347,27 @@ fn icon_button(label: &str, message: Message) -> Element<'_, Message> {
         .on_press(message)
         .style(|_, status| flat_style(status))
         .into()
+}
+
+fn pin_style(active: bool, status: button::Status) -> button::Style {
+    let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let background = if active {
+        ACTIVE_BG
+    } else if hover {
+        HOVER_BG
+    } else {
+        FIELD_BG
+    };
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color: TEXT,
+        border: Border {
+            radius: 10.0.into(),
+            width: if active { 1.0 } else { 0.0 },
+            color: ACCENT,
+        },
+        ..button::Style::default()
+    }
 }
 
 fn flat_style(status: button::Status) -> button::Style {
