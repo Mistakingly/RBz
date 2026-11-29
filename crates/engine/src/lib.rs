@@ -25,6 +25,8 @@ pub enum EngineEvent {
     LoadStarted(String),
     LoadFinished(String),
     TitleChanged(String),
+    /// The page asked to open a link in a new window (for example `target="_blank"`).
+    NewWindowRequested(String),
 }
 
 /// What the shell can ask any engine backend to do.
@@ -38,6 +40,7 @@ pub trait Engine {
     /// Takes keyboard focus away from the page, back to the browser chrome.
     fn focus_parent(&self);
     fn set_bounds(&self, bounds: Bounds);
+    fn set_visible(&self, visible: bool);
     fn current_url(&self) -> Option<String>;
 }
 

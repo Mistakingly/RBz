@@ -31,6 +31,6 @@ On a Linux Wayland session, RBz runs through XWayland, because wry can only embe
 
 ## Status
 
-Milestone 1 of the [plan](https://claude.ai/artifact/2Qm1y4MaS89cHiSBUyfDUA) gives you one window and one webview, plus an address bar with back, forward and reload. Text that is not a URL becomes a Google search.
+RBz now has a Zen-style vertical sidebar with back, forward and reload buttons, an address bar, a **New tab** button and a list of tabs you can switch between or close. Each tab gets its own webview. At most 5 stay loaded, and older background tabs reload when you select them again. Links that try to open a new window open in a new tab. While the sidebar has focus, Ctrl+T opens a new tab, Ctrl+W closes the current one, Ctrl+L jumps to the address bar and F5 reloads.
 
-Next up is milestone 2: a vertical tab sidebar, pinned tabs, and unloading background tabs.
+Next in the [plan](https://claude.ai/artifact/2Qm1y4MaS89cHiSBUyfDUA): workspaces and restoring your session.

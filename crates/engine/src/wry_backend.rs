@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use raw_window_handle::HasWindowHandle;
 use wry::dpi::{LogicalPosition, LogicalSize};
-use wry::{PageLoadEvent, Rect, WebView, WebViewBuilder};
+use wry::{NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
 
 use crate::{Bounds, Engine, EngineEvent};
 
@@ -25,6 +25,7 @@ impl WryEngine {
     ) -> Result<Self, String> {
         let tx = Rc::new(on_event);
         let title_tx = Rc::clone(&tx);
+        let window_tx = Rc::clone(&tx);
 
         let view = WebViewBuilder::new()
             .with_url(url)
@@ -39,6 +40,10 @@ impl WryEngine {
             })
             .with_document_title_changed_handler(move |title| {
                 title_tx(EngineEvent::TitleChanged(title));
+            })
+            .with_new_window_req_handler(move |url, _features| {
+                window_tx(EngineEvent::NewWindowRequested(url));
+                NewWindowResponse::Deny
             })
             .build_as_child(parent)
             .map_err(|e| e.to_string())?;
@@ -77,6 +82,10 @@ impl Engine for WryEngine {
 
     fn focus_parent(&self) {
         let _ = self.view.focus_parent();
+    }
+
+    fn set_visible(&self, visible: bool) {
+        let _ = self.view.set_visible(visible);
     }
 
     fn set_bounds(&self, bounds: Bounds) {
