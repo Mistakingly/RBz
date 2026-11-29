@@ -4,6 +4,9 @@
 //! back / forward / reload. The page itself is rendered by the engine
 //! (see `rbz-engine`); this crate only draws the browser chrome.
 
+// Release builds on Windows open without a console window.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::cell::RefCell;
 use std::time::Duration;
 
