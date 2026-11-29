@@ -4,7 +4,10 @@
 //! the system WebView backend (wry) can later be joined by a Servo backend
 //! without touching the UI code.
 
+pub mod blocker;
 mod url;
+#[cfg(windows)]
+mod windows;
 mod wry_backend;
 
 pub use url::normalize_input;
@@ -40,6 +43,8 @@ pub trait Engine {
     /// Takes keyboard focus away from the page, back to the browser chrome.
     fn focus_parent(&self);
     fn set_bounds(&self, bounds: Bounds);
+    /// Shows or hides the page. Hidden pages are told they are in the
+    /// background so the engine can reduce their memory use.
     fn set_visible(&self, visible: bool);
     fn current_url(&self) -> Option<String>;
 }

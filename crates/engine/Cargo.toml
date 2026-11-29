@@ -6,6 +6,14 @@ edition.workspace = true
 [dependencies]
 wry = "0.58"
 raw-window-handle = "0.6"
+# Network ad/tracker blocking with Brave's filter engine. `single-thread` is
+# left off so the engine can be built on a background thread and shared.
+adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows = "0.62"
+windows-core = "0.62"

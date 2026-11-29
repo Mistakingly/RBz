@@ -33,4 +33,8 @@ On a Linux Wayland session, RBz runs through XWayland, because wry can only embe
 
 RBz now has a Zen-style vertical sidebar with back, forward and reload buttons, an address bar, a **New tab** button and a list of tabs you can switch between or close. Each tab gets its own webview. At most 5 stay loaded, and older background tabs reload when you select them again. Links that try to open a new window open in a new tab. While the sidebar has focus, Ctrl+T opens a new tab, Ctrl+W closes the current one, Ctrl+L jumps to the address bar and F5 reloads.
 
+Tabs work the Zen way: the button on a loaded tab is **−** and unloads it, keeping the tab but freeing its memory. An unloaded tab is dimmed and its button becomes **✕**, which closes it. Right-click a tab for Reload, Unload, Pin/Unpin and Close. Pinned tabs sit at the top, are never closed or unloaded automatically, and come back after a restart.
+
+On Windows, RBz blocks ads and trackers using the EasyList and EasyPrivacy lists. The lists are downloaded once and refreshed weekly. Background tabs are also switched to WebView2's low-memory mode.
+
 Next in the [plan](https://claude.ai/artifact/2Qm1y4MaS89cHiSBUyfDUA): workspaces and restoring your session.

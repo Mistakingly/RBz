@@ -83,6 +83,7 @@ fn main() -> iced::Result {
         eprintln!("rbz: could not initialise the platform toolkit: {err}");
         std::process::exit(1);
     }
+    rbz_engine::blocker::start_loading();
 
     iced::application(Browser::new, Browser::update, Browser::view)
         .title(Browser::title)

@@ -48,6 +48,11 @@ impl WryEngine {
             .build_as_child(parent)
             .map_err(|e| e.to_string())?;
 
+        #[cfg(windows)]
+        if let Err(err) = crate::windows::install_request_filter(&view) {
+            eprintln!("rbz: ad blocking unavailable: {err}");
+        }
+
         Ok(Self { view })
     }
 }
@@ -86,6 +91,8 @@ impl Engine for WryEngine {
 
     fn set_visible(&self, visible: bool) {
         let _ = self.view.set_visible(visible);
+        #[cfg(windows)]
+        crate::windows::set_background(&self.view, !visible);
     }
 
     fn set_bounds(&self, bounds: Bounds) {
