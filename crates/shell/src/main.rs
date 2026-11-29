@@ -207,6 +207,8 @@ enum Message {
     OpenFromHistory(String),
     ClearHistory,
     FocusAddress,
+    /// Whether the address bar has keyboard focus, checked after a click.
+    AddressFocused(bool),
     CommandChanged(String),
     CommandSubmit,
     CloseCommand,
@@ -617,15 +619,41 @@ impl Browser {
             Message::CloseActiveTab => return self.close_tab(self.active),
             Message::FocusAddress => {
                 with_engine(self.active, |e| e.focus_parent());
-                return iced::widget::operation::focus(ADDRESS_ID);
+                self.start_editing();
+                return Task::batch([
+                    iced::widget::operation::focus(ADDRESS_ID),
+                    iced::widget::operation::select_all(ADDRESS_ID),
+                ]);
             }
             // A click on the chrome must pull keyboard focus back from the
             // page; otherwise typing keeps going to the webview (Windows).
-            Message::ChromeClicked => with_engine(self.active, |e| e.focus_parent()),
+            Message::ChromeClicked => {
+                with_engine(self.active, |e| e.focus_parent());
+                if self.command.is_none() {
+                    return iced::widget::operation::is_focused(ADDRESS_ID)
+                        .map(Message::AddressFocused);
+                }
+            }
+            Message::AddressFocused(true) => {
+                // Like other browsers: the first click selects the whole
+                // address, so typing replaces it and autofill can kick in.
+                if self.editing.is_none() {
+                    self.start_editing();
+                    return iced::widget::operation::select_all(ADDRESS_ID);
+                }
+            }
+            Message::AddressFocused(false) => self.editing = None,
             Message::Engine(id, event) => return self.apply(id, event),
             Message::PumpPlatform => rbz_engine::pump_platform(),
         }
         Task::none()
+    }
+
+    /// Starts editing the address bar, showing frequent pages to pick from.
+    fn start_editing(&mut self) {
+        let mut editing = omnibox::Omnibox::new(&self.history);
+        editing.value = self.address.clone();
+        self.editing = Some(editing);
     }
 
     /// Loads `url` in the active tab.
