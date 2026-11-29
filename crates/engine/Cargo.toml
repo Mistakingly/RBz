@@ -1,0 +1,11 @@
+[package]
+name = "rbz-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wry = "0.58"
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
