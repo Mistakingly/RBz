@@ -1,0 +1,9 @@
+[package]
+name = "rbz"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rbz-engine = { path = "../engine" }
+iced = { version = "0.14", features = ["tokio"] }
+raw-window-handle = "0.6"
