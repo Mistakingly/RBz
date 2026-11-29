@@ -121,6 +121,7 @@ impl Browser {
                 self.error = Some("no window to attach the webview to".into());
             }
             Message::WindowReady(Some(id)) => {
+                eprintln!("rbz: window ready, creating webview");
                 self.window = Some(id);
                 let url = self.address.clone();
                 let bounds = self.page_bounds();
@@ -131,7 +132,13 @@ impl Browser {
                 })
                 .map(Message::EngineCreated);
             }
-            Message::EngineCreated(result) => self.error = result.err(),
+            Message::EngineCreated(result) => {
+                match &result {
+                    Ok(()) => eprintln!("rbz: webview created"),
+                    Err(err) => eprintln!("rbz: webview failed: {err}"),
+                }
+                self.error = result.err();
+            }
             Message::Resized(id, size) => {
                 if Some(id) == self.window {
                     self.size = size;
@@ -167,6 +174,7 @@ impl Browser {
     }
 
     fn apply(&mut self, event: EngineEvent) {
+        eprintln!("rbz: {event:?}");
         match event {
             EngineEvent::LoadStarted(url) => {
                 self.loading = true;
