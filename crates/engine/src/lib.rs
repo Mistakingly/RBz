@@ -38,6 +38,8 @@ pub enum EngineEvent {
     /// A picture of the page, as PNG bytes, asked for with
     /// [`Engine::capture`]. Empty when the capture failed.
     Snapshot(Vec<u8>),
+    /// How many matches the last [`Engine::find`] has on the page.
+    FindResult(u32),
 }
 
 /// What the shell can ask any engine backend to do.
@@ -55,6 +57,12 @@ pub trait Engine {
     /// background so the engine can reduce their memory use.
     fn set_visible(&self, visible: bool);
     fn current_url(&self) -> Option<String>;
+    /// Finds `query` on the page and selects the next (or previous) match.
+    /// `restart` starts again from the top, for a new query. An empty query
+    /// clears the selection. Reports [`EngineEvent::FindResult`].
+    fn find(&self, query: &str, backwards: bool, restart: bool);
+    /// Sets the page zoom (1.0 is 100%).
+    fn set_zoom(&self, factor: f64);
     /// Pauses any audio or video playing on the page.
     fn pause_media(&self);
     /// Asks for a picture of the page, delivered later as

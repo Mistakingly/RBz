@@ -11,6 +11,7 @@ mod favicon;
 mod history;
 mod omnibox;
 mod session;
+mod zoom;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -44,6 +45,7 @@ const PIN_COLUMNS: usize = 3;
 const PIN_TILE_HEIGHT: f32 = 44.0;
 const ADDRESS_ID: &str = "address";
 const COMMAND_ID: &str = "command";
+const FIND_ID: &str = "find";
 /// Window and taskbar icon: 64x64 raw RGBA made from assets/icon.png.
 const ICON_RGBA: &[u8] = include_bytes!("../../../assets/icon-64.rgba");
 const ICON_SIZE: u32 = 64;
@@ -188,6 +190,19 @@ struct Browser {
     favicon_requested: std::collections::HashSet<String>,
     /// The pinned tile under the mouse, which shows its − button.
     hovered_pin: Option<TabId>,
+    zoom: zoom::Zoom,
+    /// Addresses of closed tabs, most recent last, for Ctrl+Shift+T.
+    closed: Vec<String>,
+    /// The find-in-page bar (Ctrl+F), when open.
+    find: Option<FindBar>,
+}
+
+#[derive(Debug, Default)]
+struct FindBar {
+    query: String,
+    /// Matches on the page, and which one is selected (from 1).
+    count: u32,
+    index: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -232,6 +247,18 @@ enum Message {
     /// Closes every tab that isn't pinned, like Zen's Clear.
     ClearTabs,
     HoverPin(Option<TabId>),
+    Zoom(zoom::Step),
+    /// Reopens the most recently closed tab (Ctrl+Shift+T).
+    ReopenClosed,
+    /// Moves to the next (1) or previous (-1) tab (Ctrl+Tab).
+    CycleTab(i32),
+    /// Ctrl+1..8 picks that tab, Ctrl+9 the last one.
+    SelectIndex(usize),
+    OpenFind,
+    FindChanged(String),
+    /// Next match, or the previous one when true.
+    FindNext(bool),
+    CloseFind,
     Engine(TabId, EngineEvent),
     PumpPlatform,
 }
@@ -243,6 +270,7 @@ impl Browser {
             ..Self::default()
         };
         browser.history = history::History::load();
+        browser.zoom = zoom::Zoom::load();
         // Restore the last session: tabs come back unloaded, except the one
         // that was active, which loads once the window is ready.
         let mut active = None;
@@ -430,6 +458,28 @@ impl Browser {
         session::save(&tabs);
     }
 
+    fn close_find(&mut self) {
+        if self.find.take().is_some() {
+            with_engine(self.active, |e| e.find("", false, true));
+        }
+    }
+
+    fn remember_closed(&mut self, url: String) {
+        if url.is_empty() || url == "about:blank" {
+            return;
+        }
+        self.closed.push(url);
+        if self.closed.len() > 25 {
+            self.closed.remove(0);
+        }
+    }
+
+    /// Applies the remembered zoom for the page a tab shows.
+    fn apply_zoom(&self, id: TabId, url: &str) {
+        let level = self.zoom.level(site(url));
+        with_engine(id, |e| e.set_zoom(level));
+    }
+
     fn clear_tabs(&mut self) -> Task<Message> {
         self.menu = None;
         let active_cleared = self.tabs.iter().any(|t| t.id == self.active && !t.pinned);
@@ -444,6 +494,15 @@ impl Browser {
                 engines.remove(id);
             }
         });
+        let urls: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.pinned)
+            .map(|t| t.url.clone())
+            .collect();
+        for url in urls {
+            self.remember_closed(url);
+        }
         self.tabs.retain(|t| t.pinned);
         self.save_session();
         match self.tabs.first().map(|t| t.id) {
@@ -461,7 +520,8 @@ impl Browser {
             // Pinned tabs stay; closing one only unloads it.
             return self.unload_tab(id);
         }
-        self.tabs.remove(index);
+        let tab = self.tabs.remove(index);
+        self.remember_closed(tab.url);
         ENGINES.with_borrow_mut(|engines| engines.remove(&id));
         self.save_session();
 
@@ -517,6 +577,10 @@ impl Browser {
             }
             Message::WebviewCreated(id, result) => match result {
                 Ok(()) => {
+                    if let Some(url) = self.tabs.iter().find(|t| t.id == id).map(|t| t.url.clone())
+                    {
+                        self.apply_zoom(id, &url);
+                    }
                     if !self.tabs.iter().any(|t| t.id == id) {
                         // Closed while its webview was being created.
                         ENGINES.with_borrow_mut(|engines| engines.remove(&id));
@@ -621,6 +685,9 @@ impl Browser {
             }
             Message::SelectTab(id) => {
                 self.menu = None;
+                if id != self.active {
+                    self.close_find();
+                }
                 self.editing = None;
                 return self.activate(id);
             }
@@ -663,6 +730,10 @@ impl Browser {
             Message::CloseMenu => {
                 if self.command.is_some() {
                     return self.update(Message::CloseCommand);
+                }
+                if self.find.is_some() {
+                    self.close_find();
+                    return Task::none();
                 }
                 self.menu = None;
                 self.show_history = false;
@@ -719,6 +790,72 @@ impl Browser {
             }
             Message::HoverPin(id) => self.hovered_pin = id,
             Message::ClearTabs => return self.clear_tabs(),
+            Message::Zoom(step) => {
+                let url = self.active_tab().map(|t| t.url.clone()).unwrap_or_default();
+                let site = site(&url).to_string();
+                let level = self.zoom.apply(&site, step);
+                // Like other browsers, zoom applies to every tab on the site.
+                for tab in &self.tabs {
+                    if tab.id == self.active || (!site.is_empty() && self::site(&tab.url) == site) {
+                        with_engine(tab.id, |e| e.set_zoom(level));
+                    }
+                }
+            }
+            Message::OpenFind => {
+                with_engine(self.active, |e| e.focus_parent());
+                self.find.get_or_insert_with(FindBar::default);
+                return Task::batch([
+                    iced::widget::operation::focus(FIND_ID),
+                    iced::widget::operation::select_all(FIND_ID),
+                ]);
+            }
+            Message::FindChanged(query) => {
+                if let Some(find) = &mut self.find {
+                    with_engine(self.active, |e| e.find(&query, false, true));
+                    find.query = query;
+                    find.index = 1;
+                }
+            }
+            Message::FindNext(backwards) => {
+                if let Some(find) = &mut self.find
+                    && !find.query.is_empty()
+                {
+                    with_engine(self.active, |e| e.find(&find.query, backwards, false));
+                    if find.count > 0 {
+                        find.index = if backwards {
+                            (find.index as i64 - 2).rem_euclid(find.count as i64) as u32 + 1
+                        } else {
+                            find.index % find.count + 1
+                        };
+                    }
+                }
+            }
+            Message::CloseFind => self.close_find(),
+            Message::ReopenClosed => {
+                if let Some(url) = self.closed.pop() {
+                    return self.open_tab(url);
+                }
+            }
+            Message::CycleTab(step) => {
+                let count = self.tabs.len() as i32;
+                if count > 1
+                    && let Some(index) = self.tabs.iter().position(|t| t.id == self.active)
+                {
+                    let next = (index as i32 + step).rem_euclid(count) as usize;
+                    let id = self.tabs[next].id;
+                    return self.handle(Message::SelectTab(id));
+                }
+            }
+            Message::SelectIndex(n) => {
+                let tab = if n >= 9 {
+                    self.tabs.last()
+                } else {
+                    self.tabs.get(n.saturating_sub(1))
+                };
+                if let Some(id) = tab.map(|t| t.id) {
+                    return self.handle(Message::SelectTab(id));
+                }
+            }
             Message::Engine(id, event) => return self.apply(id, event),
             Message::PumpPlatform => rbz_engine::pump_platform(),
         }
@@ -749,6 +886,12 @@ impl Browser {
     }
 
     fn apply(&mut self, id: TabId, event: EngineEvent) -> Task<Message> {
+        if let EngineEvent::LoadStarted(url)
+        | EngineEvent::LoadFinished(url)
+        | EngineEvent::UrlChanged(url) = &event
+        {
+            self.apply_zoom(id, url);
+        }
         let active = id == self.active;
         let loading = matches!(event, EngineEvent::LoadStarted(_));
         let Some(tab) = self.tab_mut(id) else {
@@ -795,6 +938,17 @@ impl Browser {
                 self.history.record_visit(&url, &title);
                 return Task::none();
             }
+            EngineEvent::FindResult(count) => {
+                if active && let Some(find) = &mut self.find {
+                    find.count = count;
+                    if count == 0 {
+                        find.index = 0;
+                    } else if find.index == 0 || find.index > count {
+                        find.index = 1;
+                    }
+                }
+                return Task::none();
+            }
             EngineEvent::Snapshot(png) => {
                 if active && self.command.is_some() {
                     if !png.is_empty() {
@@ -804,15 +958,11 @@ impl Browser {
                 }
                 return Task::none();
             }
-            EngineEvent::Shortcut(key) => {
-                let message = match key.as_str() {
-                    "t" => Message::NewTab,
-                    "w" => Message::CloseActiveTab,
-                    "l" => Message::FocusAddress,
-                    "h" => Message::ToggleHistory,
-                    _ => return Task::none(),
+            EngineEvent::Shortcut(name) => {
+                return match named_shortcut(&name) {
+                    Some(message) => self.handle(message),
+                    None => Task::none(),
                 };
-                return self.update(message);
             }
         }
         if let Some((url, title)) = visit {
@@ -920,7 +1070,53 @@ impl Browser {
         } else {
             scrollable(tabs).height(Length::Fill).into()
         };
-        let mut top = column![address].spacing(4);
+        let level = self
+            .active_tab()
+            .map_or(1.0, |t| self.zoom.level(site(&t.url)));
+        let mut address_row = row![address].spacing(4).align_y(iced::Alignment::Center);
+        if (level - 1.0).abs() > 0.001 {
+            // Shows the zoom when it isn't 100%; click to reset.
+            address_row = address_row.push(
+                button(text(zoom::percent(level)).size(11))
+                    .padding([7, 6])
+                    .on_press(Message::Zoom(zoom::Step::Reset))
+                    .style(|_, status| tab_style(true, status)),
+            );
+        }
+        let mut top = column![address_row].spacing(4);
+        if let Some(find) = &self.find {
+            let input = text_input("Find in page", &find.query)
+                .id(FIND_ID)
+                .on_input(Message::FindChanged)
+                .on_submit(Message::FindNext(false))
+                .padding([6, 10])
+                .size(13)
+                .style(address_style);
+            let status = if find.query.is_empty() {
+                String::new()
+            } else {
+                format!("{}/{}", find.index, find.count)
+            };
+            let small = |label, message| {
+                button(text(label).size(12).center())
+                    .width(22)
+                    .height(26)
+                    .padding(0)
+                    .on_press(message)
+                    .style(|_, status| flat_style(status))
+            };
+            top = top.push(
+                row![
+                    input,
+                    text(status).size(11).color(DIM_TEXT),
+                    small("\u{2191}", Message::FindNext(true)),
+                    small("\u{2193}", Message::FindNext(false)),
+                    small("\u{2715}", Message::CloseFind),
+                ]
+                .spacing(2)
+                .align_y(iced::Alignment::Center),
+            );
+        }
         if let Some(editing) = &self.editing
             && !editing.suggestions.is_empty()
         {
@@ -1249,10 +1445,8 @@ impl Browser {
                     key: keyboard::Key::Named(key::Named::ArrowUp),
                     ..
                 }) => Some(Message::MoveSelection(-1)),
-                Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
-                    if modifiers.command() =>
-                {
-                    shortcut(&key)
+                Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                    shortcut(&key, modifiers)
                 }
                 _ => None,
             }),
@@ -1318,16 +1512,54 @@ fn host(url: &str) -> &str {
     rest.split(['/', '?', '#']).next().unwrap_or(rest)
 }
 
-/// Keyboard shortcuts, active while the browser chrome has focus.
-fn shortcut(key: &keyboard::Key) -> Option<Message> {
-    match key.as_ref() {
-        keyboard::Key::Character("t") => Some(Message::NewTab),
-        keyboard::Key::Character("w") => Some(Message::CloseActiveTab),
-        keyboard::Key::Character("l") => Some(Message::FocusAddress),
-        keyboard::Key::Character("h") => Some(Message::ToggleHistory),
-        keyboard::Key::Named(key::Named::F5) => Some(Message::Reload),
-        _ => None,
+/// Keyboard shortcuts, active while the browser chrome has focus. The page
+/// forwards the same ones by name (see `named_shortcut`).
+fn shortcut(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Message> {
+    if let keyboard::Key::Named(key::Named::F5) = key.as_ref() {
+        return Some(Message::Reload);
     }
+    if !modifiers.command() || modifiers.alt() {
+        return None;
+    }
+    let name = match key.as_ref() {
+        keyboard::Key::Named(key::Named::Tab) if modifiers.shift() => "prev-tab".to_string(),
+        keyboard::Key::Named(key::Named::Tab) => "next-tab".to_string(),
+        keyboard::Key::Character(c) => {
+            let c = c.to_lowercase();
+            match (modifiers.shift(), c.as_str()) {
+                (true, "t") => "reopen".to_string(),
+                (true, "+" | "=") | (false, "+" | "=") => "zoom-in".to_string(),
+                (false, "-") => "zoom-out".to_string(),
+                (false, "0") => "zoom-reset".to_string(),
+                (false, "r") => return Some(Message::Reload),
+                (false, "t" | "w" | "l" | "h" | "f") => c,
+                (false, d) if d.len() == 1 && d.chars().all(|ch| ('1'..='9').contains(&ch)) => {
+                    format!("tab-{d}")
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    named_shortcut(&name)
+}
+
+/// Browser shortcuts by name, shared by the chrome and the page.
+fn named_shortcut(name: &str) -> Option<Message> {
+    Some(match name {
+        "t" => Message::NewTab,
+        "w" => Message::CloseActiveTab,
+        "l" => Message::FocusAddress,
+        "h" => Message::ToggleHistory,
+        "f" => Message::OpenFind,
+        "reopen" => Message::ReopenClosed,
+        "next-tab" => Message::CycleTab(1),
+        "prev-tab" => Message::CycleTab(-1),
+        "zoom-in" => Message::Zoom(zoom::Step::In),
+        "zoom-out" => Message::Zoom(zoom::Step::Out),
+        "zoom-reset" => Message::Zoom(zoom::Step::Reset),
+        _ => Message::SelectIndex(name.strip_prefix("tab-")?.parse().ok()?),
+    })
 }
 
 const SIDEBAR_BG: Color = Color::from_rgb(0.11, 0.11, 0.13);

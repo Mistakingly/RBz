@@ -12,13 +12,33 @@ use crate::{Bounds, Engine, EngineEvent};
 /// rest work whether the page or the sidebar has keyboard focus.
 const SHORTCUT_SCRIPT: &str = r#"
 window.addEventListener('keydown', function (e) {
-  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+  if (e.altKey || !(e.ctrlKey || e.metaKey)) return;
   var key = (e.key || '').toLowerCase();
-  if (['t', 'w', 'l', 'h'].indexOf(key) === -1) return;
+  var name = null;
+  if (e.shiftKey) {
+    if (key === 't') name = 'reopen';
+    else if (key === 'tab') name = 'prev-tab';
+    else if (key === '+') name = 'zoom-in';
+  } else if (['t', 'w', 'l', 'h', 'f'].indexOf(key) !== -1) name = key;
+  else if (key === '=' || key === '+') name = 'zoom-in';
+  else if (key === '-') name = 'zoom-out';
+  else if (key === '0') name = 'zoom-reset';
+  else if (key === 'tab') name = 'next-tab';
+  else if (/^[1-9]$/.test(key)) name = 'tab-' + key;
+  if (!name) return;
   e.preventDefault();
   e.stopPropagation();
-  window.ipc.postMessage('rbz-shortcut:' + key);
+  window.ipc.postMessage('rbz-shortcut:' + name);
 }, true);
+var rbzLastWheel = 0;
+window.addEventListener('wheel', function (e) {
+  if (!e.ctrlKey || e.deltaY === 0) return;
+  e.preventDefault();
+  var now = Date.now();
+  if (now - rbzLastWheel < 80) return;
+  rbzLastWheel = now;
+  window.ipc.postMessage('rbz-shortcut:' + (e.deltaY < 0 ? 'zoom-in' : 'zoom-out'));
+}, { capture: true, passive: false });
 (function () {
   if (window.top !== window) return;
   var last = location.href;
@@ -39,6 +59,41 @@ window.addEventListener('keydown', function (e) {
   window.addEventListener('hashchange', report);
 })();
 "#;
+
+/// Selects the next match with the browser's own find, and reports how many
+/// matches the page text has.
+const FIND_SCRIPT: &str = r#"(function (q, back, restart) {
+  var sel = window.getSelection();
+  if (restart || !q) sel.removeAllRanges();
+  var count = 0;
+  if (q) {
+    var found = window.find(q, false, back, true, false, false, false);
+    var text = ((document.body && document.body.innerText) || '').toLowerCase();
+    var needle = q.toLowerCase();
+    for (var i = text.indexOf(needle); i !== -1; i = text.indexOf(needle, i + needle.length)) count++;
+    if (!found) count = 0;
+  }
+  window.ipc.postMessage('rbz-find:' + count);
+})"#;
+
+/// A JavaScript string literal for `text`.
+fn js_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || c == '\u{2028}' || c == '\u{2029}' => {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
 
 /// Pauses every audio and video element on the page, except on YouTube,
 /// which is often left playing music in the background.
@@ -120,6 +175,8 @@ impl WryEngine {
                         let body = request.body();
                         if let Some(key) = body.strip_prefix("rbz-shortcut:") {
                             ipc_tx(EngineEvent::Shortcut(key.to_string()));
+                        } else if let Some(count) = body.strip_prefix("rbz-find:") {
+                            ipc_tx(EngineEvent::FindResult(count.parse().unwrap_or(0)));
                         } else if let Some(url) = body.strip_prefix("rbz-url:") {
                             ipc_tx(EngineEvent::UrlChanged(url.to_string()));
                         }
@@ -218,6 +275,18 @@ impl Engine for WryEngine {
         self.view.url().ok()
     }
 
+    fn find(&self, query: &str, backwards: bool, restart: bool) {
+        let script = format!(
+            "{FIND_SCRIPT}({}, {backwards}, {restart});",
+            js_string(query)
+        );
+        let _ = self.view.evaluate_script(&script);
+    }
+
+    fn set_zoom(&self, factor: f64) {
+        let _ = self.view.zoom(factor);
+    }
+
     fn pause_media(&self) {
         let _ = self.view.evaluate_script(PAUSE_SCRIPT);
     }
@@ -231,5 +300,16 @@ impl Engine for WryEngine {
     #[cfg(not(windows))]
     fn capture(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::js_string;
+
+    #[test]
+    fn escapes_js_strings() {
+        assert_eq!(js_string("a\"b\\c\nd"), r#""a\"b\\c\nd""#);
+        assert_eq!(js_string("</script>"), "\"</script>\"");
     }
 }
