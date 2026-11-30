@@ -165,6 +165,8 @@ jobs:
           for ($i = 1; $i -le 10; $i++) { [Win]::SetCursorPos($pt.X + 10 * $i, $pt.Y + 5 * $i) | Out-Null; Start-Sleep -Milliseconds 50 }
           [Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep 1
           $null = [Win]::GetWindowRect($p.MainWindowHandle, [ref]$r); "after drag: $($r.Left),$($r.Top) $($r.Right),$($r.Bottom)"
+          # Back on screen, so the close button is not past the screen's edge.
+          $null = [Win]::MoveWindow($p.MainWindowHandle, 20, 20, 960, 680, $true); Start-Sleep 1
           ClickTop 23; Start-Sleep 3
           $p.Refresh(); "after close click: exited=$($p.HasExited)"
 
