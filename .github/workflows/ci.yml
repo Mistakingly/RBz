@@ -125,7 +125,9 @@ jobs:
           function ClickClient($x, $y) {
             $pt = New-Object POINT; $pt.X = $x; $pt.Y = $y
             $null = [Win]::ClientToScreen($p.MainWindowHandle, [ref]$pt)
-            [Win]::SetCursorPos($pt.X, $pt.Y) | Out-Null
+            # Glide in like a real mouse so the app sees the cursor arrive.
+            for ($i = 3; $i -ge 0; $i--) { [Win]::SetCursorPos($pt.X - 6 * $i, $pt.Y + 4 * $i) | Out-Null; Start-Sleep -Milliseconds 60 }
+            Start-Sleep -Milliseconds 150
             [Win]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80
             [Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
           }
@@ -142,7 +144,8 @@ jobs:
           "--- drag $([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
           $pt = New-Object POINT; $pt.X = 140; $pt.Y = 20
           $null = [Win]::ClientToScreen($p.MainWindowHandle, [ref]$pt)
-          [Win]::SetCursorPos($pt.X, $pt.Y) | Out-Null
+          [Win]::SetCursorPos($pt.X - 5, $pt.Y) | Out-Null; Start-Sleep -Milliseconds 100
+          [Win]::SetCursorPos($pt.X, $pt.Y) | Out-Null; Start-Sleep -Milliseconds 200
           [Win]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 300
           for ($i = 1; $i -le 10; $i++) { [Win]::SetCursorPos($pt.X + 10 * $i, $pt.Y + 5 * $i) | Out-Null; Start-Sleep -Milliseconds 50 }
           [Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep 1
