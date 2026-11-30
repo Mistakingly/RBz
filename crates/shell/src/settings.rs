@@ -49,6 +49,8 @@ pub struct Settings {
     pub block_ads: bool,
     /// Pause videos (except YouTube) when switching away from their tab.
     pub pause_background_video: bool,
+    /// Hide the toolbar until the mouse reaches the top of the window.
+    pub compact_toolbar: bool,
 }
 
 impl Default for Settings {
@@ -58,6 +60,7 @@ impl Default for Settings {
             home: "https://www.google.com".to_string(),
             block_ads: true,
             pause_background_video: true,
+            compact_toolbar: true,
         }
     }
 }
@@ -85,11 +88,12 @@ impl Settings {
 
 fn serialize(s: &Settings) -> String {
     format!(
-        "search\t{}\nhome\t{}\nblock_ads\t{}\npause_background_video\t{}\n",
+        "search\t{}\nhome\t{}\nblock_ads\t{}\npause_background_video\t{}\ncompact_toolbar\t{}\n",
         s.search.key(),
         s.home.replace(['\t', '\n', '\r'], ""),
         s.block_ads,
-        s.pause_background_video
+        s.pause_background_video,
+        s.compact_toolbar
     )
 }
 
@@ -109,6 +113,7 @@ fn parse(text: &str) -> Settings {
             "home" if !value.is_empty() => settings.home = value.to_string(),
             "block_ads" => settings.block_ads = value != "false",
             "pause_background_video" => settings.pause_background_video = value != "false",
+            "compact_toolbar" => settings.compact_toolbar = value != "false",
             _ => {}
         }
     }
@@ -126,6 +131,7 @@ mod tests {
             home: "https://example.org".into(),
             block_ads: false,
             pause_background_video: false,
+            compact_toolbar: false,
         };
         assert_eq!(parse(&serialize(&settings)), settings);
         assert_eq!(parse("junk\nsearch\tnope\n"), Settings::default());

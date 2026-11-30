@@ -7,6 +7,7 @@
 // Release builds on Windows open without a console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod bookmarks;
 mod favicon;
 mod history;
 mod icons;
@@ -44,6 +45,8 @@ const MAX_LIVE_TABS: usize = 5;
 /// Pinned tiles per row, and their height.
 const PIN_COLUMNS: usize = 3;
 const PIN_TILE_HEIGHT: f32 = 44.0;
+/// Height of the top toolbar (window buttons, navigation, bookmarks).
+const TOOLBAR_HEIGHT: f32 = 40.0;
 const ADDRESS_ID: &str = "address";
 const COMMAND_ID: &str = "command";
 const FIND_ID: &str = "find";
@@ -204,6 +207,19 @@ struct Browser {
     show_settings: bool,
     /// Briefly true after Copy link, to show a check mark.
     copied: bool,
+    bookmarks: bookmarks::Bookmarks,
+    /// The ⋯ menu or the bookmarks list, when open.
+    overlay: Option<Overlay>,
+    /// Whether the mouse is over the top edge or the toolbar, which shows
+    /// the toolbar in compact mode.
+    toolbar_hover: bool,
+    hide_sidebar: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Overlay {
+    AppMenu,
+    Bookmarks,
 }
 
 #[derive(Debug, Default)]
@@ -276,6 +292,15 @@ enum Message {
     WindowMaximize,
     WindowClose,
     WindowResize(window::Direction),
+    ToolbarHover(bool),
+    ToggleSidebar,
+    OpenOverlay(Overlay),
+    CloseOverlay,
+    /// Adds or removes the current page from bookmarks.
+    ToggleBookmark,
+    OpenBookmark(String),
+    RemoveBookmark(String),
+    SetCompactToolbar(bool),
     OpenFind,
     FindChanged(String),
     /// Next match, or the previous one when true.
@@ -294,6 +319,7 @@ impl Browser {
         browser.history = history::History::load();
         browser.zoom = zoom::Zoom::load();
         browser.settings = settings::Settings::load();
+        browser.bookmarks = bookmarks::Bookmarks::load();
         browser.apply_settings();
         // Restore the last session: tabs come back unloaded, except the one
         // that was active, which loads once the window is ready.
@@ -333,11 +359,75 @@ impl Browser {
     }
 
     fn page_bounds(&self) -> Bounds {
+        let left = self.left_inset();
+        let top = self.top_inset();
         Bounds {
-            x: f64::from(SIDEBAR_WIDTH),
-            y: f64::from(PAGE_MARGIN),
-            width: f64::from((self.size.width - SIDEBAR_WIDTH - PAGE_MARGIN).max(1.0)),
-            height: f64::from((self.size.height - 2.0 * PAGE_MARGIN).max(1.0)),
+            x: f64::from(left),
+            y: f64::from(top),
+            width: f64::from((self.size.width - left - PAGE_MARGIN).max(1.0)),
+            height: f64::from((self.size.height - top - PAGE_MARGIN).max(1.0)),
+        }
+    }
+
+    /// The toolbar is always shown, or in compact mode only while the
+    /// mouse is at the top of the window or one of its menus is open.
+    fn toolbar_shown(&self) -> bool {
+        !self.settings.compact_toolbar || self.toolbar_hover || self.overlay.is_some()
+    }
+
+    fn top_inset(&self) -> f32 {
+        if self.toolbar_shown() {
+            TOOLBAR_HEIGHT
+        } else {
+            PAGE_MARGIN
+        }
+    }
+
+    fn left_inset(&self) -> f32 {
+        if self.hide_sidebar {
+            PAGE_MARGIN
+        } else {
+            SIDEBAR_WIDTH
+        }
+    }
+
+    /// Moves the page to fit around the toolbar and sidebar.
+    fn relayout(&self) {
+        let bounds = self.page_bounds();
+        with_engine(self.active, |e| e.set_bounds(bounds));
+    }
+
+    /// Whether something is drawn where the page is, so the page has to be
+    /// swapped for a picture of itself.
+    fn page_covered(&self) -> bool {
+        self.command.is_some()
+            || self.overlay == Some(Overlay::Bookmarks)
+            || (self.overlay == Some(Overlay::AppMenu) && self.hide_sidebar)
+    }
+
+    fn cover_page(&mut self) {
+        self.snapshot = None;
+        // Take a picture of the page first where the engine can, so it
+        // stays visible (dimmed) behind; it is hidden once that arrives.
+        with_engine(self.active, |e| {
+            e.focus_parent();
+            if !e.capture() {
+                e.set_visible(false);
+            }
+        });
+    }
+
+    fn uncover_page(&mut self) {
+        if !self.page_covered() {
+            self.snapshot = None;
+            with_engine(self.active, |e| e.set_visible(true));
+        }
+    }
+
+    fn close_overlay(&mut self) {
+        if self.overlay.take().is_some() {
+            self.uncover_page();
+            self.relayout();
         }
     }
 
@@ -678,8 +768,7 @@ impl Browser {
             }
             Message::CloseCommand => {
                 if self.command.take().is_some() {
-                    self.snapshot = None;
-                    with_engine(self.active, |e| e.set_visible(true));
+                    self.uncover_page();
                 }
             }
             Message::MoveSelection(step) => {
@@ -711,17 +800,9 @@ impl Browser {
                 if self.command.is_some() {
                     return iced::widget::operation::focus(COMMAND_ID);
                 }
+                self.close_overlay();
                 self.command = Some(omnibox::Omnibox::new(&self.history));
-                self.snapshot = None;
-                // Take a picture of the page first where the engine can, so
-                // it stays visible (dimmed) behind the bar. The page is
-                // hidden once the picture arrives.
-                with_engine(self.active, |e| {
-                    e.focus_parent();
-                    if !e.capture() {
-                        e.set_visible(false);
-                    }
-                });
+                self.cover_page();
                 return iced::widget::operation::focus(COMMAND_ID);
             }
             Message::SelectTab(id) => {
@@ -772,6 +853,10 @@ impl Browser {
                 if self.command.is_some() {
                     return self.update(Message::CloseCommand);
                 }
+                if self.overlay.is_some() {
+                    self.close_overlay();
+                    return Task::none();
+                }
                 if self.find.is_some() {
                     self.close_find();
                     return Task::none();
@@ -782,6 +867,11 @@ impl Browser {
                 self.editing = None;
             }
             Message::ToggleHistory => {
+                self.close_overlay();
+                if self.hide_sidebar {
+                    self.hide_sidebar = false;
+                    self.relayout();
+                }
                 self.menu = None;
                 self.show_settings = false;
                 self.show_history = !self.show_history;
@@ -845,6 +935,11 @@ impl Browser {
                 }
             }
             Message::ToggleSettings => {
+                self.close_overlay();
+                if self.hide_sidebar {
+                    self.hide_sidebar = false;
+                    self.relayout();
+                }
                 self.menu = None;
                 self.show_history = false;
                 self.show_settings = !self.show_settings;
@@ -901,9 +996,55 @@ impl Browser {
                 }
             }
             Message::WindowClose => {
+                self.close_overlay();
                 if let Some(id) = self.window {
                     return window::close(id);
                 }
+            }
+            Message::ToolbarHover(hover) => {
+                if hover != self.toolbar_hover {
+                    self.toolbar_hover = hover;
+                    self.relayout();
+                }
+            }
+            Message::ToggleSidebar => {
+                self.close_overlay();
+                self.hide_sidebar = !self.hide_sidebar;
+                self.relayout();
+            }
+            Message::OpenOverlay(overlay) => {
+                if self.overlay == Some(overlay) {
+                    self.close_overlay();
+                } else {
+                    self.menu = None;
+                    let was_covered = self.page_covered();
+                    self.overlay = Some(overlay);
+                    self.relayout();
+                    if self.page_covered() && !was_covered {
+                        self.cover_page();
+                    } else if !self.page_covered() && was_covered {
+                        self.uncover_page();
+                    }
+                }
+            }
+            Message::CloseOverlay => self.close_overlay(),
+            Message::ToggleBookmark => {
+                self.close_overlay();
+                if let Some(tab) = self.active_tab() {
+                    let (url, title) = (tab.url.clone(), tab.title.clone());
+                    self.bookmarks.toggle(&url, &title);
+                }
+            }
+            Message::OpenBookmark(url) => {
+                self.close_overlay();
+                self.editing = None;
+                return self.navigate(url);
+            }
+            Message::RemoveBookmark(url) => self.bookmarks.remove(&url),
+            Message::SetCompactToolbar(on) => {
+                self.settings.compact_toolbar = on;
+                self.save_settings();
+                self.relayout();
             }
             Message::WindowResize(direction) => {
                 if let Some(id) = self.window {
@@ -911,6 +1052,7 @@ impl Browser {
                 }
             }
             Message::OpenFind => {
+                self.close_overlay();
                 with_engine(self.active, |e| e.focus_parent());
                 self.find.get_or_insert_with(FindBar::default);
                 return Task::batch([
@@ -941,6 +1083,7 @@ impl Browser {
             }
             Message::CloseFind => self.close_find(),
             Message::ReopenClosed => {
+                self.close_overlay();
                 if let Some(url) = self.closed.pop() {
                     return self.open_tab(url);
                 }
@@ -1059,7 +1202,7 @@ impl Browser {
                 return Task::none();
             }
             EngineEvent::Snapshot(png) => {
-                if active && self.command.is_some() {
+                if active && self.page_covered() {
                     if !png.is_empty() {
                         self.snapshot = Some(iced::widget::image::Handle::from_bytes(png));
                     }
@@ -1084,38 +1227,13 @@ impl Browser {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let loading = self.active_tab().is_some_and(|t| t.loading);
-        // The top row doubles as the title bar: drag the empty part to move
-        // the window, double-click it to maximize.
-        let drag_area = mouse_area(container(text("")).width(Length::Fill).height(32))
-            .on_press(Message::WindowDrag)
-            .on_double_click(Message::WindowMaximize);
-        let nav = row![
-            svg_button(icons::back(), Message::Back),
-            svg_button(icons::forward(), Message::Forward),
-            svg_button(
-                if loading {
-                    icons::close()
-                } else {
-                    icons::reload()
-                },
-                Message::Reload
-            ),
-            drag_area,
-            window_button(icons::minimize(), Message::WindowMinimize, false),
-            window_button(icons::maximize(), Message::WindowMaximize, false),
-            window_button(icons::close(), Message::WindowClose, true),
-        ]
-        .spacing(2)
-        .align_y(iced::Alignment::Center);
-
         let level = self
             .active_tab()
             .map_or(1.0, |t| self.zoom.level(site(&t.url)));
         let zoomed = (level - 1.0).abs() > 0.001;
         let shown = self.editing.as_ref().map_or(&self.address, |e| &e.value);
         // Room on the right for the zoom level and the copy link button.
-        let right_room = if zoomed { 76.0 } else { 34.0 };
+        let right_room = if zoomed { 104.0 } else { 62.0 };
         let address_input = text_input(
             &format!("Search {} or type a URL", self.settings.search.name()),
             shown,
@@ -1144,6 +1262,21 @@ impl Browser {
                     .style(|_, status| tab_style(true, status)),
             );
         }
+        let current = self.active_tab().map(|t| t.url.as_str()).unwrap_or("");
+        let marked = self.bookmarks.contains(current);
+        extras = extras.push(
+            button(
+                iced::widget::svg(icons::star(marked))
+                    .width(14)
+                    .height(14)
+                    .style(move |_, _| iced::widget::svg::Style {
+                        color: Some(if marked { ACCENT } else { DIM_TEXT }),
+                    }),
+            )
+            .padding(5)
+            .on_press(Message::ToggleBookmark)
+            .style(|_, status| flat_style(status)),
+        );
         extras = extras.push(
             button(
                 iced::widget::svg(if self.copied {
@@ -1284,7 +1417,7 @@ impl Browser {
             ),
         ]
         .spacing(2);
-        let mut sidebar = column![nav, top, list]
+        let mut sidebar = column![top, list]
             .spacing(8)
             .padding(iced::Padding {
                 top: 4.0,
@@ -1323,12 +1456,6 @@ impl Browser {
                 .interaction(interaction)
         };
         let page = column![
-            edge(
-                Length::Fill,
-                Length::Fixed(PAGE_MARGIN),
-                Direction::North,
-                mouse::Interaction::ResizingVertically
-            ),
             row![
                 page,
                 edge(
@@ -1360,15 +1487,262 @@ impl Browser {
             Direction::West,
             mouse::Interaction::ResizingHorizontally,
         );
-        let base = container(row![west, sidebar, page])
+        let mut body = row![west];
+        if !self.hide_sidebar {
+            body = body.push(sidebar);
+        }
+        let body = body.push(page).height(Length::Fill);
+        // The toolbar, or in compact mode a thin strip at the top edge that
+        // drops the toolbar down when the mouse reaches it.
+        let top: Element<'_, Message> = if self.toolbar_shown() {
+            let toolbar = self.toolbar();
+            if self.settings.compact_toolbar {
+                mouse_area(toolbar)
+                    .on_enter(Message::ToolbarHover(true))
+                    .on_exit(Message::ToolbarHover(false))
+                    .into()
+            } else {
+                toolbar
+            }
+        } else {
+            mouse_area(container(text("")).width(Length::Fill).height(PAGE_MARGIN))
+                .on_enter(Message::ToolbarHover(true))
+                .on_move(|_| Message::ToolbarHover(true))
+                .into()
+        };
+        let base = container(column![top, body])
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_| container::background(SIDEBAR_BG));
 
-        match &self.command {
-            Some(command) => stack![base, self.command_bar(command)].into(),
+        if let Some(command) = &self.command {
+            return stack![base, self.command_bar(command)].into();
+        }
+        match self.overlay {
+            Some(overlay) => {
+                let panel = match overlay {
+                    Overlay::AppMenu => container(self.app_menu())
+                        .padding(iced::Padding::ZERO.top(TOOLBAR_HEIGHT).left(6.0)),
+                    Overlay::Bookmarks => container(self.bookmarks_list())
+                        .align_right(Length::Fill)
+                        .padding(iced::Padding::ZERO.top(TOOLBAR_HEIGHT).right(100.0)),
+                };
+                // Clicking anywhere outside the panel closes it.
+                let backdrop =
+                    mouse_area(container(text("")).width(Length::Fill).height(Length::Fill))
+                        .on_press(Message::CloseOverlay);
+                stack![base, backdrop, panel].into()
+            }
             None => base.into(),
         }
+    }
+
+    /// The top bar: menu, sidebar toggle, navigation, bookmarks, and the
+    /// window buttons. Its empty space moves the window.
+    fn toolbar(&self) -> Element<'_, Message> {
+        let loading = self.active_tab().is_some_and(|t| t.loading);
+        let mut bar = row![
+            toggle_svg_button(
+                icons::dots(),
+                Message::OpenOverlay(Overlay::AppMenu),
+                self.overlay == Some(Overlay::AppMenu)
+            ),
+            toggle_svg_button(icons::sidebar(), Message::ToggleSidebar, false),
+            container(text("")).width(6),
+            svg_button(icons::back(), Message::Back),
+            svg_button(icons::forward(), Message::Forward),
+            svg_button(
+                if loading {
+                    icons::close()
+                } else {
+                    icons::reload()
+                },
+                Message::Reload
+            ),
+            container(text("")).width(8),
+        ]
+        .spacing(2)
+        .align_y(iced::Alignment::Center);
+
+        // As many bookmarks as fit; the rest are in the bookmarks list.
+        let fixed = 6.0 * 34.0 + 14.0 + 130.0 + 3.0 * 46.0 + 40.0;
+        let mut room = self.size.width - fixed;
+        for mark in self.bookmarks.items() {
+            let label: String = mark.label().chars().take(20).collect();
+            let width = 34.0 + 6.5 * label.chars().count() as f32;
+            if width > room {
+                break;
+            }
+            room -= width + 2.0;
+            bar = bar.push(
+                button(
+                    row![
+                        self.favicon(&mark.url, 14.0, true),
+                        text(label).size(12).wrapping(Wrapping::None)
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+                )
+                .padding([5, 8])
+                .on_press(Message::OpenBookmark(mark.url.clone()))
+                .style(|_, status| tab_style(false, status)),
+            );
+        }
+        let drag_area = mouse_area(
+            container(text(""))
+                .width(Length::Fill)
+                .height(TOOLBAR_HEIGHT),
+        )
+        .on_press(Message::WindowDrag)
+        .on_double_click(Message::WindowMaximize);
+        let all = button(
+            row![
+                iced::widget::svg(icons::folder())
+                    .width(15)
+                    .height(15)
+                    .style(|_, _| iced::widget::svg::Style { color: Some(TEXT) }),
+                text("Bookmarks").size(12)
+            ]
+            .spacing(6)
+            .align_y(iced::Alignment::Center),
+        )
+        .padding([5, 8])
+        .on_press(Message::OpenOverlay(Overlay::Bookmarks))
+        .style({
+            let open = self.overlay == Some(Overlay::Bookmarks);
+            move |_, status| tab_style(open, status)
+        });
+        let bar = bar.push(drag_area).push(all).push(
+            row![
+                window_button(icons::minimize(), Message::WindowMinimize, false),
+                window_button(icons::maximize(), Message::WindowMaximize, false),
+                window_button(icons::close(), Message::WindowClose, true),
+            ]
+            .spacing(0),
+        );
+        container(bar)
+            .height(TOOLBAR_HEIGHT)
+            .width(Length::Fill)
+            .padding(iced::Padding::ZERO.left(6.0))
+            .center_y(TOOLBAR_HEIGHT)
+            .style(|_| container::background(SIDEBAR_BG))
+            .into()
+    }
+
+    /// The ⋯ menu.
+    fn app_menu(&self) -> Element<'_, Message> {
+        let item = |label: &'static str, shortcut: &'static str, message: Message| {
+            button(
+                row![
+                    text(label).size(13).width(Length::Fill),
+                    text(shortcut).size(11).color(DIM_TEXT)
+                ]
+                .align_y(iced::Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([7, 12])
+            .on_press(message)
+            .style(|_, status| tab_style(false, status))
+        };
+        let url = self.active_tab().map(|t| t.url.as_str()).unwrap_or("");
+        let marked = self.bookmarks.contains(url);
+        let level = self.zoom.level(site(url));
+        let zoom_button = |label: &'static str, message: Message| {
+            button(text(label).size(14).center())
+                .width(30)
+                .height(28)
+                .padding(0)
+                .on_press(message)
+                .style(|_, status| pin_style(false, status))
+        };
+        let zoom_row = row![
+            text("Zoom").size(13).width(Length::Fill),
+            zoom_button("\u{2212}", Message::Zoom(zoom::Step::Out)),
+            button(text(zoom::percent(level)).size(12).center())
+                .width(52)
+                .padding([6, 0])
+                .on_press(Message::Zoom(zoom::Step::Reset))
+                .style(|_, status| tab_style(false, status)),
+            zoom_button("+", Message::Zoom(zoom::Step::In)),
+        ]
+        .spacing(4)
+        .padding([2, 12])
+        .align_y(iced::Alignment::Center);
+        let divider = || {
+            container(text(""))
+                .height(1)
+                .width(Length::Fill)
+                .style(|_| container::background(FIELD_BG))
+        };
+        let items = column![
+            item("New tab", "Ctrl+T", Message::NewTab),
+            item("Reopen closed tab", "Ctrl+Shift+T", Message::ReopenClosed),
+            divider(),
+            item(
+                if marked {
+                    "Remove bookmark"
+                } else {
+                    "Bookmark this page"
+                },
+                "",
+                Message::ToggleBookmark
+            ),
+            item("Bookmarks", "", Message::OpenOverlay(Overlay::Bookmarks)),
+            item("History", "Ctrl+H", Message::ToggleHistory),
+            divider(),
+            item("Find in page", "Ctrl+F", Message::OpenFind),
+            zoom_row,
+            divider(),
+            item("Settings", "", Message::ToggleSettings),
+            item("Exit", "", Message::WindowClose),
+        ]
+        .spacing(2);
+        popup(items, 250.0)
+    }
+
+    /// Every bookmark, to open or remove.
+    fn bookmarks_list(&self) -> Element<'_, Message> {
+        let mut list = column![].spacing(1);
+        if self.bookmarks.items().is_empty() {
+            list = list.push(
+                container(
+                    text("No bookmarks yet. Click the star in the address bar to add one.")
+                        .size(12)
+                        .color(DIM_TEXT),
+                )
+                .padding([8, 10]),
+            );
+        }
+        for mark in self.bookmarks.items() {
+            list = list.push(
+                row![
+                    button(
+                        row![
+                            self.favicon(&mark.url, 16.0, true),
+                            text(mark.label())
+                                .size(13)
+                                .wrapping(Wrapping::None)
+                                .width(Length::Fill)
+                        ]
+                        .spacing(8)
+                        .align_y(iced::Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([6, 10])
+                    .on_press(Message::OpenBookmark(mark.url.clone()))
+                    .style(|_, status| tab_style(false, status)),
+                    button(text("\u{2715}").size(11).center())
+                        .width(24)
+                        .height(24)
+                        .padding(0)
+                        .on_press(Message::RemoveBookmark(mark.url.clone()))
+                        .style(|_, status| flat_style(status)),
+                ]
+                .spacing(2)
+                .align_y(iced::Alignment::Center),
+            );
+        }
+        popup(scrollable(list).height(Length::Shrink), 300.0)
     }
 
     /// The centered search bar shown by Ctrl+T and the New tab button.
@@ -1576,6 +1950,11 @@ impl Browser {
                 self.settings.pause_background_video,
                 Message::SetPauseVideo
             ),
+            switch(
+                "Hide the toolbar until the mouse reaches the top",
+                self.settings.compact_toolbar,
+                Message::SetCompactToolbar
+            ),
             heading("Data"),
             action("Reset zoom on all sites", Message::ResetAllZoom),
             action("Clear history", Message::ClearHistory),
@@ -1714,9 +2093,7 @@ impl Browser {
                                 | mouse::Event::ButtonReleased(_)
                                 | mouse::Event::CursorEntered
                                 | mouse::Event::CursorLeft
-                        ) | Event::Window(
-                            window::Event::Focused | window::Event::Unfocused
-                        )
+                        ) | Event::Window(window::Event::Focused | window::Event::Unfocused)
                     )
                 {
                     eprintln!("rbz: {} event {event:?} {status:?}", debug_ms());
@@ -1878,6 +2255,32 @@ const DIM_TEXT: Color = Color::from_rgb(0.55, 0.55, 0.6);
 const MENU_BG: Color = Color::from_rgb(0.15, 0.15, 0.18);
 const BACKDROP: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.5);
 const ACCENT: Color = Color::from_rgb(0.55, 0.45, 0.95);
+
+/// A floating panel for menus.
+fn popup<'a>(content: impl Into<Element<'a, Message>>, width: f32) -> Element<'a, Message> {
+    // Swallow clicks so they don't reach the backdrop, which closes it.
+    mouse_area(
+        container(content)
+            .padding(6)
+            .width(width)
+            .style(|_| container::Style {
+                background: Some(Background::Color(MENU_BG)),
+                border: Border {
+                    radius: 10.0.into(),
+                    width: 1.0,
+                    color: FIELD_BG,
+                },
+                shadow: iced::Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.5),
+                    offset: iced::Vector::new(0.0, 4.0),
+                    blur_radius: 16.0,
+                },
+                ..container::Style::default()
+            }),
+    )
+    .on_press(Message::Noop)
+    .into()
+}
 
 fn svg_button(icon: iced::widget::svg::Handle, message: Message) -> Element<'static, Message> {
     toggle_svg_button(icon, message, false)

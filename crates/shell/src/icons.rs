@@ -53,3 +53,26 @@ pub fn settings() -> svg::Handle {
         r#"<circle cx="12" cy="12" r="6.5"/><circle cx="12" cy="12" r="2.5"/><path stroke-width="2.6" d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/>"#,
     )
 }
+
+pub fn dots() -> svg::Handle {
+    icon(
+        r#"<circle cx="5" cy="12" r="1.3" fill="white"/><circle cx="12" cy="12" r="1.3" fill="white"/><circle cx="19" cy="12" r="1.3" fill="white"/>"#,
+    )
+}
+
+pub fn sidebar() -> svg::Handle {
+    icon(r#"<rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M9.5 5v14"/>"#)
+}
+
+pub fn star(filled: bool) -> svg::Handle {
+    let fill = if filled { "white" } else { "none" };
+    icon(&format!(
+        r#"<path fill="{fill}" d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/>"#
+    ))
+}
+
+pub fn folder() -> svg::Handle {
+    icon(
+        r#"<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>"#,
+    )
+}
