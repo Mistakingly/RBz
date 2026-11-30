@@ -1,5 +1,14 @@
+use std::sync::RwLock;
+
 /// Search engine used when the address bar input is not a URL.
-const SEARCH_URL: &str = "https://www.google.com/search?q=";
+static SEARCH_URL: RwLock<&'static str> = RwLock::new("https://www.google.com/search?q=");
+
+/// Sets the search address that queries are appended to.
+pub fn set_search_url(url: &'static str) {
+    if let Ok(mut current) = SEARCH_URL.write() {
+        *current = url;
+    }
+}
 
 /// Turns what the user typed into the address bar into a URL to load.
 ///
@@ -17,7 +26,10 @@ pub fn normalize_input(input: &str) -> String {
     if looks_like_host(input) {
         return format!("https://{input}");
     }
-    format!("{SEARCH_URL}{}", encode_query(input))
+    let search = SEARCH_URL
+        .read()
+        .map_or("https://www.google.com/search?q=", |s| *s);
+    format!("{search}{}", encode_query(input))
 }
 
 fn has_scheme(input: &str) -> bool {

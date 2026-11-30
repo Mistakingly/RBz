@@ -47,9 +47,18 @@ impl Blocker {
 }
 
 static BLOCKER: OnceLock<Blocker> = OnceLock::new();
+static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Turns ad and tracker blocking on or off (on by default).
+pub fn set_enabled(enabled: bool) {
+    ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// The shared blocker, once its lists have loaded.
 pub fn get() -> Option<&'static Blocker> {
+    if !ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     BLOCKER.get()
 }
 

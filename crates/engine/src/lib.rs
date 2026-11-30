@@ -10,7 +10,7 @@ mod url;
 mod windows;
 mod wry_backend;
 
-pub use url::normalize_input;
+pub use url::{normalize_input, set_search_url};
 pub use wry_backend::WryEngine;
 
 /// Position and size of a webview inside its parent window, in logical pixels.

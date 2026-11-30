@@ -9,8 +9,10 @@
 
 mod favicon;
 mod history;
+mod icons;
 mod omnibox;
 mod session;
+mod settings;
 mod zoom;
 
 use std::cell::RefCell;
@@ -32,7 +34,6 @@ use iced::{
 use raw_window_handle::{HandleError, HasWindowHandle, WindowHandle};
 use rbz_engine::{Bounds, Engine, EngineEvent, WryEngine, normalize_input};
 
-const HOME_URL: &str = "https://www.google.com";
 const SIDEBAR_WIDTH: f32 = 260.0;
 /// Gap around the page, so it sits on the sidebar background like a card.
 const PAGE_MARGIN: f32 = 8.0;
@@ -105,6 +106,9 @@ fn main() -> iced::Result {
         .theme(Theme::Dark)
         .window(window::Settings {
             size: INITIAL_SIZE,
+            // No system title bar: the sidebar has its own window buttons
+            // and drag area, like other browsers.
+            decorations: false,
             icon: window::icon::from_rgba(ICON_RGBA.to_vec(), ICON_SIZE, ICON_SIZE).ok(),
             ..window::Settings::default()
         })
@@ -195,6 +199,11 @@ struct Browser {
     closed: Vec<String>,
     /// The find-in-page bar (Ctrl+F), when open.
     find: Option<FindBar>,
+    settings: settings::Settings,
+    /// Whether the sidebar shows settings instead of tabs.
+    show_settings: bool,
+    /// Briefly true after Copy link, to show a check mark.
+    copied: bool,
 }
 
 #[derive(Debug, Default)]
@@ -254,6 +263,19 @@ enum Message {
     CycleTab(i32),
     /// Ctrl+1..8 picks that tab, Ctrl+9 the last one.
     SelectIndex(usize),
+    ToggleSettings,
+    SetSearch(settings::SearchEngine),
+    HomeChanged(String),
+    SetBlockAds(bool),
+    SetPauseVideo(bool),
+    ResetAllZoom,
+    CopyLink,
+    CopiedDone,
+    WindowDrag,
+    WindowMinimize,
+    WindowMaximize,
+    WindowClose,
+    WindowResize(window::Direction),
     OpenFind,
     FindChanged(String),
     /// Next match, or the previous one when true.
@@ -271,6 +293,8 @@ impl Browser {
         };
         browser.history = history::History::load();
         browser.zoom = zoom::Zoom::load();
+        browser.settings = settings::Settings::load();
+        browser.apply_settings();
         // Restore the last session: tabs come back unloaded, except the one
         // that was active, which loads once the window is ready.
         let mut active = None;
@@ -288,7 +312,7 @@ impl Browser {
         browser.active = match (active, browser.tabs.first()) {
             (Some(id), _) => id,
             (None, Some(first)) => first.id,
-            (None, None) => browser.add_tab(HOME_URL.to_string()),
+            (None, None) => browser.add_tab(browser.settings.home.clone()),
         };
         (browser, window::oldest().map(Message::WindowReady))
     }
@@ -355,7 +379,9 @@ impl Browser {
         let previous = std::mem::replace(&mut self.active, id);
         if previous != id {
             // Leaving a tab stops its videos (YouTube keeps playing).
-            with_engine(previous, |e| e.pause_media());
+            if self.settings.pause_background_video {
+                with_engine(previous, |e| e.pause_media());
+            }
         }
         self.address = url.clone();
 
@@ -458,6 +484,16 @@ impl Browser {
         session::save(&tabs);
     }
 
+    fn apply_settings(&self) {
+        rbz_engine::set_search_url(self.settings.search.url());
+        rbz_engine::blocker::set_enabled(self.settings.block_ads);
+    }
+
+    fn save_settings(&self) {
+        self.apply_settings();
+        self.settings.save();
+    }
+
     fn close_find(&mut self) {
         if self.find.take().is_some() {
             with_engine(self.active, |e| e.find("", false, true));
@@ -506,7 +542,7 @@ impl Browser {
         self.tabs.retain(|t| t.pinned);
         self.save_session();
         match self.tabs.first().map(|t| t.id) {
-            None => self.open_tab(HOME_URL.to_string()),
+            None => self.open_tab(self.settings.home.clone()),
             Some(first) if active_cleared => self.activate(first),
             Some(_) => Task::none(),
         }
@@ -526,7 +562,7 @@ impl Browser {
         self.save_session();
 
         if self.tabs.is_empty() {
-            return self.open_tab(HOME_URL.to_string());
+            return self.open_tab(self.settings.home.clone());
         }
         if id == self.active {
             let next = self.tabs[index.min(self.tabs.len() - 1)].id;
@@ -737,10 +773,12 @@ impl Browser {
                 }
                 self.menu = None;
                 self.show_history = false;
+                self.show_settings = false;
                 self.editing = None;
             }
             Message::ToggleHistory => {
                 self.menu = None;
+                self.show_settings = false;
                 self.show_history = !self.show_history;
                 self.history_query.clear();
             }
@@ -799,6 +837,72 @@ impl Browser {
                     if tab.id == self.active || (!site.is_empty() && self::site(&tab.url) == site) {
                         with_engine(tab.id, |e| e.set_zoom(level));
                     }
+                }
+            }
+            Message::ToggleSettings => {
+                self.menu = None;
+                self.show_history = false;
+                self.show_settings = !self.show_settings;
+            }
+            Message::SetSearch(engine) => {
+                self.settings.search = engine;
+                self.save_settings();
+            }
+            Message::HomeChanged(home) => {
+                self.settings.home = home;
+                self.save_settings();
+            }
+            Message::SetBlockAds(on) => {
+                self.settings.block_ads = on;
+                self.save_settings();
+            }
+            Message::SetPauseVideo(on) => {
+                self.settings.pause_background_video = on;
+                self.save_settings();
+            }
+            Message::ResetAllZoom => {
+                self.zoom.reset_all();
+                for tab in &self.tabs {
+                    with_engine(tab.id, |e| e.set_zoom(1.0));
+                }
+            }
+            Message::CopyLink => {
+                let url = self.active_tab().map(|t| t.url.clone()).unwrap_or_default();
+                self.copied = true;
+                let (tx, rx) = iced::futures::channel::oneshot::channel::<()>();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    let _ = tx.send(());
+                });
+                return Task::batch([
+                    iced::clipboard::write(url),
+                    Task::perform(rx, |_| Message::CopiedDone),
+                ]);
+            }
+            Message::CopiedDone => self.copied = false,
+            Message::WindowDrag => {
+                if let Some(id) = self.window {
+                    return window::drag(id);
+                }
+            }
+            Message::WindowMinimize => {
+                if let Some(id) = self.window {
+                    return window::minimize(id, true);
+                }
+            }
+            Message::WindowMaximize => {
+                if let Some(id) = self.window {
+                    return window::toggle_maximize(id);
+                }
+            }
+            Message::WindowClose => {
+                if let Some(id) = self.window {
+                    return window::close(id);
+                }
+            }
+            Message::WindowResize(direction) => {
+                if let Some(id) = self.window {
+                    return window::drag_resize(id, direction);
                 }
             }
             Message::OpenFind => {
@@ -976,34 +1080,89 @@ impl Browser {
 
     fn view(&self) -> Element<'_, Message> {
         let loading = self.active_tab().is_some_and(|t| t.loading);
+        // The top row doubles as the title bar: drag the empty part to move
+        // the window, double-click it to maximize.
+        let drag_area = mouse_area(container(text("")).width(Length::Fill).height(32))
+            .on_press(Message::WindowDrag)
+            .on_double_click(Message::WindowMaximize);
         let nav = row![
-            icon_button("\u{2190}", Message::Back),
-            icon_button("\u{2192}", Message::Forward),
-            icon_button(
-                if loading { "\u{2715}" } else { "\u{21BB}" },
+            svg_button(icons::back(), Message::Back),
+            svg_button(icons::forward(), Message::Forward),
+            svg_button(
+                if loading {
+                    icons::close()
+                } else {
+                    icons::reload()
+                },
                 Message::Reload
             ),
+            drag_area,
+            window_button(icons::minimize(), Message::WindowMinimize, false),
+            window_button(icons::maximize(), Message::WindowMaximize, false),
+            window_button(icons::close(), Message::WindowClose, true),
         ]
-        .spacing(2);
+        .spacing(2)
+        .align_y(iced::Alignment::Center);
 
+        let level = self
+            .active_tab()
+            .map_or(1.0, |t| self.zoom.level(site(&t.url)));
+        let zoomed = (level - 1.0).abs() > 0.001;
         let shown = self.editing.as_ref().map_or(&self.address, |e| &e.value);
-        let address = text_input("Search Google or type a URL", shown)
-            .id(ADDRESS_ID)
-            .on_input(Message::AddressChanged)
-            .on_submit(Message::Go)
-            .padding([7, 10])
-            .size(13)
-            .style(address_style);
-
-        let history_button = button(text("History").size(12))
-            .padding([5, 8])
-            .on_press(Message::ToggleHistory)
-            .style({
-                let open = self.show_history;
-                move |_, status| tab_style(open, status)
-            });
-        let nav = row![nav, iced::widget::space::horizontal(), history_button]
-            .align_y(iced::Alignment::Center);
+        // Room on the right for the zoom level and the copy link button.
+        let right_room = if zoomed { 76.0 } else { 34.0 };
+        let address_input = text_input(
+            &format!("Search {} or type a URL", self.settings.search.name()),
+            shown,
+        )
+        .id(ADDRESS_ID)
+        .on_input(Message::AddressChanged)
+        .on_submit(Message::Go)
+        .padding(iced::Padding {
+            top: 7.0,
+            right: right_room,
+            bottom: 7.0,
+            left: 10.0,
+        })
+        .size(13)
+        .style(address_style);
+        let mut extras = row![]
+            .spacing(2)
+            .align_y(iced::Alignment::Center)
+            .padding([0, 4]);
+        if zoomed {
+            // Shows the zoom when it isn't 100%; click to reset.
+            extras = extras.push(
+                button(text(zoom::percent(level)).size(11))
+                    .padding([3, 6])
+                    .on_press(Message::Zoom(zoom::Step::Reset))
+                    .style(|_, status| tab_style(true, status)),
+            );
+        }
+        extras = extras.push(
+            button(
+                iced::widget::svg(if self.copied {
+                    icons::check()
+                } else {
+                    icons::link()
+                })
+                .width(14)
+                .height(14)
+                .style(|_, _| iced::widget::svg::Style {
+                    color: Some(DIM_TEXT),
+                }),
+            )
+            .padding(5)
+            .on_press(Message::CopyLink)
+            .style(|_, status| flat_style(status)),
+        );
+        let address = stack![
+            address_input,
+            container(extras)
+                .align_right(Length::Fill)
+                .center_y(Length::Fill)
+        ]
+        .height(Length::Shrink);
 
         // Pinned tabs: a grid of site tiles, like Zen's essentials.
         let mut tabs = column![].spacing(2);
@@ -1065,25 +1224,14 @@ impl Browser {
             }
         }
 
-        let list: Element<'_, Message> = if self.show_history {
+        let list: Element<'_, Message> = if self.show_settings {
+            self.settings_view()
+        } else if self.show_history {
             self.history_view()
         } else {
             scrollable(tabs).height(Length::Fill).into()
         };
-        let level = self
-            .active_tab()
-            .map_or(1.0, |t| self.zoom.level(site(&t.url)));
-        let mut address_row = row![address].spacing(4).align_y(iced::Alignment::Center);
-        if (level - 1.0).abs() > 0.001 {
-            // Shows the zoom when it isn't 100%; click to reset.
-            address_row = address_row.push(
-                button(text(zoom::percent(level)).size(11))
-                    .padding([7, 6])
-                    .on_press(Message::Zoom(zoom::Step::Reset))
-                    .style(|_, status| tab_style(true, status)),
-            );
-        }
-        let mut top = column![address_row].spacing(4);
+        let mut top = column![address].spacing(4);
         if let Some(find) = &self.find {
             let input = text_input("Find in page", &find.query)
                 .id(FIND_ID)
@@ -1122,13 +1270,28 @@ impl Browser {
         {
             top = top.push(suggestion_list(editing, false, 12));
         }
+        let bottom = row![
+            toggle_svg_button(icons::history(), Message::ToggleHistory, self.show_history),
+            toggle_svg_button(
+                icons::settings(),
+                Message::ToggleSettings,
+                self.show_settings
+            ),
+        ]
+        .spacing(2);
         let mut sidebar = column![nav, top, list]
             .spacing(8)
-            .padding([PAGE_MARGIN, 8.0])
-            .width(SIDEBAR_WIDTH);
+            .padding(iced::Padding {
+                top: 4.0,
+                right: 8.0,
+                bottom: PAGE_MARGIN,
+                left: 4.0,
+            })
+            .width(SIDEBAR_WIDTH - 4.0);
         if let Some(err) = &self.error {
             sidebar = sidebar.push(text(format!("Engine error: {err}")).size(12));
         }
+        sidebar = sidebar.push(bottom);
 
         // The webview is a native surface placed over the empty area on the right.
         let page: Element<'_, Message> = match (&self.command, &self.snapshot) {
@@ -1138,18 +1301,61 @@ impl Browser {
                     .height(Length::Fill)
                     .content_fit(iced::ContentFit::Fill),
             )
-            .padding(
-                iced::Padding::ZERO
-                    .top(PAGE_MARGIN)
-                    .bottom(PAGE_MARGIN)
-                    .right(PAGE_MARGIN),
-            )
             .width(Length::Fill)
             .height(Length::Fill)
             .into(),
-            _ => container(text("")).width(Length::Fill).into(),
+            _ => container(text(""))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
         };
-        let base = container(row![sidebar, page])
+        // Without a system frame, the margins around the page are the
+        // window's resize handles.
+        use window::Direction;
+        let edge = |width: Length, height: Length, direction, interaction| {
+            mouse_area(container(text("")).width(width).height(height))
+                .on_press(Message::WindowResize(direction))
+                .interaction(interaction)
+        };
+        let page = column![
+            edge(
+                Length::Fill,
+                Length::Fixed(PAGE_MARGIN),
+                Direction::North,
+                mouse::Interaction::ResizingVertically
+            ),
+            row![
+                page,
+                edge(
+                    Length::Fixed(PAGE_MARGIN),
+                    Length::Fill,
+                    Direction::East,
+                    mouse::Interaction::ResizingHorizontally
+                ),
+            ]
+            .height(Length::Fill),
+            row![
+                edge(
+                    Length::Fill,
+                    Length::Fixed(PAGE_MARGIN),
+                    Direction::South,
+                    mouse::Interaction::ResizingVertically
+                ),
+                edge(
+                    Length::Fixed(PAGE_MARGIN),
+                    Length::Fixed(PAGE_MARGIN),
+                    Direction::SouthEast,
+                    mouse::Interaction::ResizingDiagonallyDown
+                ),
+            ],
+        ];
+        let west = edge(
+            Length::Fixed(4.0),
+            Length::Fill,
+            Direction::West,
+            mouse::Interaction::ResizingHorizontally,
+        );
+        let base = container(row![west, sidebar, page])
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_| container::background(SIDEBAR_BG));
@@ -1312,6 +1518,69 @@ impl Browser {
                 ..container::Style::default()
             })
             .into()
+    }
+
+    /// The settings panel, shown in the sidebar.
+    fn settings_view(&self) -> Element<'_, Message> {
+        let heading = |label| text(label).size(11).color(DIM_TEXT);
+        let mut engines = row![].spacing(4);
+        for engine in settings::SearchEngine::ALL {
+            let active = self.settings.search == engine;
+            engines = engines.push(
+                button(text(engine.name()).size(11).center())
+                    .width(Length::Fill)
+                    .padding([6, 4])
+                    .on_press(Message::SetSearch(engine))
+                    .style(move |_, status| pin_style(active, status)),
+            );
+        }
+        let home = text_input("https://www.google.com", &self.settings.home)
+            .on_input(Message::HomeChanged)
+            .padding([6, 10])
+            .size(12)
+            .style(address_style);
+        let switch = |label, on: bool, message: fn(bool) -> Message| {
+            iced::widget::toggler(on)
+                .label(label)
+                .text_size(13)
+                .size(16)
+                .spacing(8)
+                .on_toggle(message)
+        };
+        let action = |label, message| {
+            button(text(label).size(12))
+                .width(Length::Fill)
+                .padding([6, 10])
+                .on_press(message)
+                .style(|_, status| pin_style(false, status))
+        };
+        let content = column![
+            text("Settings").size(15),
+            heading("Search engine"),
+            engines,
+            heading("Home page"),
+            home,
+            heading("Browsing"),
+            switch(
+                "Block ads and trackers",
+                self.settings.block_ads,
+                Message::SetBlockAds
+            ),
+            switch(
+                "Pause videos in background tabs (not YouTube)",
+                self.settings.pause_background_video,
+                Message::SetPauseVideo
+            ),
+            heading("Data"),
+            action("Reset zoom on all sites", Message::ResetAllZoom),
+            action("Clear history", Message::ClearHistory),
+            text(format!("RBz {}", env!("CARGO_PKG_VERSION")))
+                .size(11)
+                .color(DIM_TEXT),
+        ]
+        .spacing(8)
+        .padding([4, 6]);
+        scrollable(content).height(Length::Fill).into()
     }
 
     /// The history panel: a search box and recent visits, newest first.
@@ -1572,13 +1841,62 @@ const MENU_BG: Color = Color::from_rgb(0.15, 0.15, 0.18);
 const BACKDROP: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.5);
 const ACCENT: Color = Color::from_rgb(0.55, 0.45, 0.95);
 
-fn icon_button(label: &str, message: Message) -> Element<'_, Message> {
-    button(text(label).size(16).center())
-        .width(34)
-        .height(32)
-        .on_press(message)
-        .style(|_, status| flat_style(status))
-        .into()
+fn svg_button(icon: iced::widget::svg::Handle, message: Message) -> Element<'static, Message> {
+    toggle_svg_button(icon, message, false)
+}
+
+fn toggle_svg_button(
+    icon: iced::widget::svg::Handle,
+    message: Message,
+    active: bool,
+) -> Element<'static, Message> {
+    button(
+        iced::widget::svg(icon)
+            .width(16)
+            .height(16)
+            .style(|_, _| iced::widget::svg::Style { color: Some(TEXT) }),
+    )
+    .width(32)
+    .height(32)
+    .padding(8)
+    .on_press(message)
+    .style(move |_, status| tab_style(active, status))
+    .into()
+}
+
+/// Minimize, maximize and close. Close turns red on hover, as on Windows.
+fn window_button(
+    icon: iced::widget::svg::Handle,
+    message: Message,
+    danger: bool,
+) -> Element<'static, Message> {
+    button(
+        iced::widget::svg(icon)
+            .width(14)
+            .height(14)
+            .style(|_, _| iced::widget::svg::Style {
+                color: Some(DIM_TEXT),
+            }),
+    )
+    .width(28)
+    .height(28)
+    .padding(7)
+    .on_press(message)
+    .style(move |_, status| {
+        let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let background = match (hover, danger) {
+            (true, true) => Some(Color::from_rgb(0.78, 0.17, 0.17)),
+            (true, false) => Some(FIELD_BG),
+            _ => None,
+        };
+        button::Style {
+            background: background.map(Background::Color),
+            text_color: TEXT,
+            border: Border::default().rounded(6),
+            ..button::Style::default()
+        }
+    })
+    .into()
 }
 
 fn pin_style(active: bool, status: button::Status) -> button::Style {

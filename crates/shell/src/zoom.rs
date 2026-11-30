@@ -66,6 +66,12 @@ impl Zoom {
         next
     }
 
+    /// Forgets every site's zoom.
+    pub fn reset_all(&mut self) {
+        self.levels.clear();
+        self.save();
+    }
+
     fn save(&self) {
         let Some(path) = &self.path else { return };
         if let Some(dir) = path.parent() {
