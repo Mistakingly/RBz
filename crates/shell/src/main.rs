@@ -575,7 +575,7 @@ impl Browser {
         if std::env::var_os("RBZ_DEBUG").is_some()
             && !matches!(message, Message::Favicon(..) | Message::PumpPlatform)
         {
-            eprintln!("rbz: message {message:?}");
+            eprintln!("rbz: {} message {message:?}", debug_ms());
         }
         let task = self.handle(message);
         let icons = self.request_favicons();
@@ -1705,6 +1705,32 @@ impl Browser {
         Subscription::batch([
             window::resize_events().map(|(id, size)| Message::Resized(id, size)),
             Subscription::run(engine_events),
+            iced::event::listen_with(|event, status, _window| {
+                if std::env::var_os("RBZ_DEBUG").is_some()
+                    && matches!(
+                        event,
+                        Event::Mouse(
+                            mouse::Event::ButtonPressed(_)
+                                | mouse::Event::ButtonReleased(_)
+                                | mouse::Event::CursorEntered
+                                | mouse::Event::CursorLeft
+                        ) | Event::Window(
+                            window::Event::Focused | window::Event::Unfocused
+                        )
+                    )
+                {
+                    eprintln!("rbz: {} event {event:?} {status:?}", debug_ms());
+                }
+                None
+            }),
+            iced::event::listen_with(|event, status, _window| {
+                if std::env::var_os("RBZ_DEBUG").is_some()
+                    && let Event::Mouse(mouse::Event::CursorMoved { position }) = event
+                {
+                    eprintln!("rbz: {} cursor {position:?} {status:?}", debug_ms());
+                }
+                None
+            }),
             iced::event::listen_with(|event, _status, _window| match event {
                 Event::Mouse(mouse::Event::ButtonPressed(_)) => Some(Message::ChromeClicked),
                 Event::Keyboard(keyboard::Event::KeyPressed {
@@ -1771,6 +1797,13 @@ fn suggestion_list(omnibox: &omnibox::Omnibox, new_tab: bool, size: u32) -> Elem
 }
 
 /// The host part of a URL, for compact display.
+/// Wall-clock milliseconds, to line debug logs up with the test script.
+fn debug_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
 /// The host a tab's icon is looked up by (empty for non-web pages).
 fn site(url: &str) -> &str {
     if url.starts_with("http://") || url.starts_with("https://") {

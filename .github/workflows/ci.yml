@@ -131,10 +131,15 @@ jobs:
           }
           [System.Windows.Forms.SendKeys]::SendWait("{ESC}"); Start-Sleep 1
           Shot "before-buttons"
+          # Click into the page first, like a real user, then the buttons.
+          "--- click page $([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"; ClickClient 600 300; Start-Sleep 1
+          "--- click maximize $([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
           $null = [Win]::GetWindowRect($p.MainWindowHandle, [ref]$r); "rect before: $($r.Left),$($r.Top) $($r.Right),$($r.Bottom) zoomed=$([Win]::IsZoomed($p.MainWindowHandle))"
           ClickClient 207 20; Start-Sleep 2
+          "--- after maximize $([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
           $null = [Win]::GetWindowRect($p.MainWindowHandle, [ref]$r); "after maximize click: $($r.Left),$($r.Top) $($r.Right),$($r.Bottom) zoomed=$([Win]::IsZoomed($p.MainWindowHandle))"
-          ClickClient 207 20; Start-Sleep 2
+          "--- click restore $([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"; ClickClient 207 20; Start-Sleep 2
+          "--- drag $([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
           $pt = New-Object POINT; $pt.X = 140; $pt.Y = 20
           $null = [Win]::ClientToScreen($p.MainWindowHandle, [ref]$pt)
           [Win]::SetCursorPos($pt.X, $pt.Y) | Out-Null
@@ -142,7 +147,7 @@ jobs:
           for ($i = 1; $i -le 10; $i++) { [Win]::SetCursorPos($pt.X + 10 * $i, $pt.Y + 5 * $i) | Out-Null; Start-Sleep -Milliseconds 50 }
           [Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep 1
           $null = [Win]::GetWindowRect($p.MainWindowHandle, [ref]$r); "after drag: $($r.Left),$($r.Top) $($r.Right),$($r.Bottom)"
-          ClickClient 237 20; Start-Sleep 3
+          "--- click close $([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"; ClickClient 237 20; Start-Sleep 3
           $p.Refresh(); "after close click: exited=$($p.HasExited)"
 
           if (-not $p.HasExited) { Stop-Process $p -Force }
