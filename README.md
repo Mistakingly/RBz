@@ -31,7 +31,9 @@ On a Linux Wayland session, RBz runs through XWayland, because wry can only embe
 
 ## Status
 
-RBz now has a Zen-style vertical sidebar with back, forward and reload buttons, an address bar, a **New tab** button and a list of tabs you can switch between or close. Each tab gets its own webview. At most 5 stay loaded, and older background tabs reload when you select them again. Links that try to open a new window open in a new tab. Ctrl+T opens a search bar in the middle of the window, Ctrl+W closes the current tab, Ctrl+L jumps to the address bar and F5 reloads. These shortcuts work even when the page has focus.
+RBz now has a Zen-style vertical sidebar with back, forward and reload buttons, an address bar, a **New tab** button and a list of tabs you can switch between or close. Each tab gets its own webview. At most 5 stay loaded, and older background tabs reload when you select them again. Links that try to open a new window open in a new tab. Ctrl+T opens a search bar in the middle of the window, Ctrl+W closes the current tab, Ctrl+L jumps to the address bar and F5 reloads. These shortcuts work even when the page has focus. Ctrl+Tab and Ctrl+Shift+Tab switch tabs, Ctrl+1 to Ctrl+9 jump to a tab, Ctrl+Shift+T reopens the last closed tab, and Ctrl+F finds text on the page.
+
+Zoom with Ctrl+plus, Ctrl+minus and Ctrl+0, or hold Ctrl and scroll. Each site remembers its zoom, and the level shows next to the address bar when it isn't 100% (click it to reset).
 
 The address bar and the Ctrl+T bar work like a normal browser's. They autofill sites you visit often as you type ("you" becomes "youtube.com"), and a dropdown lists matching pages and past Google searches, ranked by how often and how recently you used them. Use the arrow keys and Enter, or click, to pick one.
 
