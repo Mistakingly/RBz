@@ -178,3 +178,21 @@ fn read_stream(stream: &IStream) -> windows::core::Result<Vec<u8>> {
         Ok(bytes)
     }
 }
+
+/// Raises `view` above the other webviews in the same window.
+pub fn bring_to_front(view: &WebView) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            view.hwnd(),
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}

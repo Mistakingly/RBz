@@ -77,7 +77,7 @@ const FIND_SCRIPT: &str = r#"(function (q, back, restart) {
 })"#;
 
 /// A JavaScript string literal for `text`.
-fn js_string(text: &str) -> String {
+pub fn js_string(text: &str) -> String {
     let mut out = String::from("\"");
     for c in text.chars() {
         match c {
@@ -226,6 +226,57 @@ impl BrowserTuning for WebViewBuilder<'_> {
     #[cfg(not(windows))]
     fn with_browser_tuning(self) -> Self {
         self
+    }
+}
+
+impl WryEngine {
+    /// A webview showing part of the browser's own interface (such as the
+    /// toolbar) from `html`. It can be drawn over pages, which the shell's
+    /// own widgets cannot. The page sends commands with
+    /// `window.ipc.postMessage('rbz-ui:<command>')`.
+    pub fn new_ui<W: HasWindowHandle>(
+        parent: &W,
+        html: &str,
+        bounds: Bounds,
+        background: (u8, u8, u8),
+        on_event: impl Fn(EngineEvent) + 'static,
+    ) -> Result<Self, String> {
+        let tx: Rc<dyn Fn(EngineEvent)> = Rc::new(on_event);
+        let events = Rc::clone(&tx);
+        let view = CONTEXT
+            .with_borrow_mut(|context| {
+                WebViewBuilder::new_with_web_context(context)
+                    .with_html(html)
+                    .with_bounds(to_rect(bounds))
+                    .with_focused(false)
+                    .with_visible(false)
+                    .with_background_color((background.0, background.1, background.2, 255))
+                    // Browser shortcuts work while the toolbar has focus too.
+                    .with_initialization_script(SHORTCUT_SCRIPT)
+                    .with_ipc_handler(move |request| {
+                        let body = request.body();
+                        if let Some(command) = body.strip_prefix("rbz-ui:") {
+                            tx(EngineEvent::Ui(command.to_string()));
+                        } else if let Some(key) = body.strip_prefix("rbz-shortcut:") {
+                            tx(EngineEvent::Shortcut(key.to_string()));
+                        }
+                    })
+                    .with_browser_tuning()
+                    .build_as_child(parent)
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self { view, events })
+    }
+
+    /// Runs a script in the page.
+    pub fn run_script(&self, script: &str) {
+        let _ = self.view.evaluate_script(script);
+    }
+
+    /// Puts this webview above its sibling webviews.
+    pub fn bring_to_front(&self) {
+        #[cfg(windows)]
+        crate::windows::bring_to_front(&self.view);
     }
 }
 

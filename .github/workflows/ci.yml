@@ -150,11 +150,14 @@ jobs:
           # The runner's screen is small: fit the window on it first.
           $null = [Win]::MoveWindow($p.MainWindowHandle, 20, 20, 960, 680, $true); Start-Sleep 2
           "--- click page $([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"; ClickClient 600 300; Start-Sleep 1
+          # Catch the toolbar part way through sliding down over the page.
+          $pt = ToScreen 300 2; [Win]::SetCursorPos($pt.X, $pt.Y) | Out-Null; Start-Sleep -Milliseconds 60; Shot "slide"
+          $pt = ToScreen 300 300; [Win]::SetCursorPos($pt.X, $pt.Y) | Out-Null; Start-Sleep 2
           Glide 300 20; Shot "toolbar"
           $null = [Win]::GetWindowRect($p.MainWindowHandle, [ref]$r); "rect before: $($r.Left),$($r.Top) $($r.Right),$($r.Bottom) zoomed=$([Win]::IsZoomed($p.MainWindowHandle))"
-          ClickTop 48; Start-Sleep 2
+          ClickTop 69; Start-Sleep 2
           $null = [Win]::GetWindowRect($p.MainWindowHandle, [ref]$r); "after maximize click: $($r.Left),$($r.Top) $($r.Right),$($r.Bottom) zoomed=$([Win]::IsZoomed($p.MainWindowHandle))"
-          ClickTop 48; Start-Sleep 2
+          ClickTop 69; Start-Sleep 2
           $null = [Win]::GetWindowRect($p.MainWindowHandle, [ref]$r); "after restore click: $($r.Left),$($r.Top) $($r.Right),$($r.Bottom) zoomed=$([Win]::IsZoomed($p.MainWindowHandle))"
           Glide 500 20
           [Win]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 300
@@ -162,14 +165,14 @@ jobs:
           for ($i = 1; $i -le 10; $i++) { [Win]::SetCursorPos($pt.X + 10 * $i, $pt.Y + 5 * $i) | Out-Null; Start-Sleep -Milliseconds 50 }
           [Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep 1
           $null = [Win]::GetWindowRect($p.MainWindowHandle, [ref]$r); "after drag: $($r.Left),$($r.Top) $($r.Right),$($r.Bottom)"
-          ClickTop 20; Start-Sleep 3
+          ClickTop 23; Start-Sleep 3
           $p.Refresh(); "after close click: exited=$($p.HasExited)"
 
           if (-not $p.HasExited) { Stop-Process $p -Force }
           Start-Sleep 2
           Get-Content smoke/status.txt, smoke/stderr.txt, smoke/stdout.txt
           # Print small copies of the screenshots so they can be read from the job log.
-          foreach ($name in @("zoom-find", "toolbar")) {
+          foreach ($name in @("zoom-find", "slide", "toolbar")) {
             $img = [System.Drawing.Image]::FromFile("$PWD/smoke/$name.png")
             $small = New-Object System.Drawing.Bitmap $img, 800, ([int](800 * $img.Height / $img.Width))
             $ms = New-Object System.IO.MemoryStream

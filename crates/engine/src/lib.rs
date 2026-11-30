@@ -12,6 +12,7 @@ mod wry_backend;
 
 pub use url::{normalize_input, set_search_url};
 pub use wry_backend::WryEngine;
+pub use wry_backend::js_string;
 
 /// Position and size of a webview inside its parent window, in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,6 +41,8 @@ pub enum EngineEvent {
     Snapshot(Vec<u8>),
     /// How many matches the last [`Engine::find`] has on the page.
     FindResult(u32),
+    /// A command from a browser-UI webview (see [`WryEngine::new_ui`]).
+    Ui(String),
 }
 
 /// What the shell can ask any engine backend to do.

@@ -10,29 +10,17 @@ fn icon(body: &str) -> svg::Handle {
     svg::Handle::from_memory(svg.into_bytes())
 }
 
-pub fn back() -> svg::Handle {
-    icon(r#"<path d="M19 12H5M12 19l-7-7 7-7"/>"#)
-}
+pub const BACK: &str = r#"<path d="M19 12H5M12 19l-7-7 7-7"/>"#;
 
-pub fn forward() -> svg::Handle {
-    icon(r#"<path d="M5 12h14M12 5l7 7-7 7"/>"#)
-}
+pub const FORWARD: &str = r#"<path d="M5 12h14M12 5l7 7-7 7"/>"#;
 
-pub fn reload() -> svg::Handle {
-    icon(r#"<path d="M20.5 12a8.5 8.5 0 1 1-2.5-6"/><path d="M20 3v5h-5"/>"#)
-}
+pub const RELOAD: &str = r#"<path d="M20.5 12a8.5 8.5 0 1 1-2.5-6"/><path d="M20 3v5h-5"/>"#;
 
-pub fn close() -> svg::Handle {
-    icon(r#"<path d="M17 7 7 17M7 7l10 10"/>"#)
-}
+pub const CLOSE: &str = r#"<path d="M17 7 7 17M7 7l10 10"/>"#;
 
-pub fn minimize() -> svg::Handle {
-    icon(r#"<path d="M6 12h12"/>"#)
-}
+pub const MINIMIZE: &str = r#"<path d="M6 12h12"/>"#;
 
-pub fn maximize() -> svg::Handle {
-    icon(r#"<rect x="6" y="6" width="12" height="12" rx="1.5"/>"#)
-}
+pub const MAXIMIZE: &str = r#"<rect x="6" y="6" width="12" height="12" rx="1.5"/>"#;
 
 pub fn link() -> svg::Handle {
     icon(
@@ -54,15 +42,10 @@ pub fn settings() -> svg::Handle {
     )
 }
 
-pub fn dots() -> svg::Handle {
-    icon(
-        r#"<circle cx="5" cy="12" r="1.3" fill="white"/><circle cx="12" cy="12" r="1.3" fill="white"/><circle cx="19" cy="12" r="1.3" fill="white"/>"#,
-    )
-}
+pub const DOTS: &str = r#"<circle cx="5" cy="12" r="1.3" fill="white"/><circle cx="12" cy="12" r="1.3" fill="white"/><circle cx="19" cy="12" r="1.3" fill="white"/>"#;
 
-pub fn sidebar() -> svg::Handle {
-    icon(r#"<rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M9.5 5v14"/>"#)
-}
+pub const SIDEBAR: &str =
+    r#"<rect x="3.5" y="5" width="17" height="14" rx="2"/><path d="M9.5 5v14"/>"#;
 
 pub fn star(filled: bool) -> svg::Handle {
     let fill = if filled { "white" } else { "none" };
@@ -71,8 +54,4 @@ pub fn star(filled: bool) -> svg::Handle {
     ))
 }
 
-pub fn folder() -> svg::Handle {
-    icon(
-        r#"<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>"#,
-    )
-}
+pub const FOLDER: &str = r#"<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>"#;

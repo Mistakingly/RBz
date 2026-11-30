@@ -14,12 +14,13 @@ mod icons;
 mod omnibox;
 mod session;
 mod settings;
+mod toolbar;
 mod zoom;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iced::futures::{Stream, StreamExt};
@@ -55,11 +56,27 @@ const ICON_RGBA: &[u8] = include_bytes!("../../../assets/icon-64.rgba");
 const ICON_SIZE: u32 = 64;
 
 type TabId = u64;
+/// Events from the toolbar webview carry this id.
+const TOOLBAR_ID: TabId = TabId::MAX;
+/// How long the toolbar takes to slide in or out.
+const TOOLBAR_SLIDE: Duration = Duration::from_millis(150);
+/// In compact mode, how long the toolbar waits for the mouse to come onto
+/// it after the top edge showed it.
+const TOOLBAR_GRACE: Duration = Duration::from_millis(900);
 
 thread_local! {
     // Webviews are not `Send`, so they live on the main (UI) thread, which is
     // where iced runs both `update` and `window::run` callbacks.
     static ENGINES: RefCell<HashMap<TabId, WryEngine>> = RefCell::new(HashMap::new());
+    static TOOLBAR: RefCell<Option<WryEngine>> = const { RefCell::new(None) };
+}
+
+fn with_toolbar(f: impl FnOnce(&WryEngine)) {
+    TOOLBAR.with_borrow(|toolbar| {
+        if let Some(toolbar) = toolbar {
+            f(toolbar);
+        }
+    });
 }
 
 fn with_engine(id: TabId, f: impl FnOnce(&WryEngine)) {
@@ -213,6 +230,14 @@ struct Browser {
     /// Whether the mouse is over the top edge or the toolbar, which shows
     /// the toolbar in compact mode.
     toolbar_hover: bool,
+    /// When the top edge showed the toolbar, until the mouse comes onto it.
+    hover_since: Option<Instant>,
+    /// How far the toolbar has slid down, from 0 (hidden) to 1 (shown),
+    /// and the slide in progress: when it started and where from.
+    toolbar_pos: f32,
+    slide: Option<(Instant, f32)>,
+    /// What the toolbar was last told to show; None until it has loaded.
+    toolbar_state: Option<toolbar::State>,
     hide_sidebar: bool,
 }
 
@@ -293,6 +318,9 @@ enum Message {
     WindowClose,
     WindowResize(window::Direction),
     ToolbarHover(bool),
+    ToolbarCreated(Result<(), String>),
+    /// A frame of the toolbar sliding in or out.
+    ToolbarFrame,
     ToggleSidebar,
     OpenOverlay(Overlay),
     CloseOverlay,
@@ -375,12 +403,176 @@ impl Browser {
         !self.settings.compact_toolbar || self.toolbar_hover || self.overlay.is_some()
     }
 
+    /// In compact mode the toolbar slides over the page, so the page does
+    /// not move; otherwise the page sits below it.
     fn top_inset(&self) -> f32 {
-        if self.toolbar_shown() {
-            TOOLBAR_HEIGHT
-        } else {
+        if self.settings.compact_toolbar {
             PAGE_MARGIN
+        } else {
+            TOOLBAR_HEIGHT
         }
+    }
+
+    /// Puts the toolbar where its slide has got to.
+    fn place_toolbar(&self) {
+        let pos = self.toolbar_pos;
+        let bounds = Bounds {
+            x: 0.0,
+            y: f64::from(TOOLBAR_HEIGHT * (pos - 1.0)),
+            width: f64::from(self.size.width),
+            height: f64::from(TOOLBAR_HEIGHT),
+        };
+        with_toolbar(|t| {
+            t.set_bounds(bounds);
+            t.set_visible(pos > 0.0);
+        });
+    }
+
+    /// Starts the toolbar sliding if it should be shown or hidden, and sends
+    /// it what changed. Runs after every message.
+    fn sync_toolbar(&mut self) {
+        if let Some(since) = self.hover_since
+            && self.toolbar_hover
+            && since.elapsed() > TOOLBAR_GRACE
+        {
+            // The mouse touched the top edge but never came onto the bar.
+            self.toolbar_hover = false;
+            self.hover_since = None;
+        }
+        let target = if self.toolbar_shown() { 1.0 } else { 0.0 };
+        match self.slide {
+            Some((start, from)) => {
+                let t = (start.elapsed().as_secs_f32() / TOOLBAR_SLIDE.as_secs_f32()).min(1.0);
+                let to = if from < target || (from == target && target == 1.0) {
+                    1.0
+                } else {
+                    0.0
+                };
+                if to != target {
+                    // Turned around half way.
+                    self.slide = Some((Instant::now(), self.toolbar_pos));
+                } else {
+                    // Ease out: quick at first, settling gently.
+                    let eased = 1.0 - (1.0 - t).powi(3);
+                    self.toolbar_pos = from + (to - from) * eased;
+                    if t >= 1.0 {
+                        self.toolbar_pos = to;
+                        self.slide = None;
+                    }
+                }
+                self.place_toolbar();
+            }
+            None if self.toolbar_pos != target => {
+                if self.settings.compact_toolbar || self.toolbar_pos != 0.0 {
+                    self.slide = Some((Instant::now(), self.toolbar_pos));
+                    if target > 0.0 {
+                        with_toolbar(|t| t.bring_to_front());
+                    }
+                } else {
+                    // Switching compact mode off: no need to animate.
+                    self.toolbar_pos = target;
+                    self.place_toolbar();
+                }
+            }
+            None => {}
+        }
+
+        let Some(sent) = &self.toolbar_state else {
+            return;
+        };
+        let state = toolbar::State {
+            loading: self.active_tab().is_some_and(|t| t.loading),
+            menu_open: self.overlay == Some(Overlay::AppMenu),
+            list_open: self.overlay == Some(Overlay::Bookmarks),
+            bookmarks: self
+                .bookmarks
+                .items()
+                .iter()
+                .take(40)
+                .map(|m| {
+                    (
+                        m.url.clone(),
+                        m.label().to_string(),
+                        site(&m.url).to_string(),
+                    )
+                })
+                .collect(),
+        };
+        if *sent != state {
+            with_toolbar(|t| t.run_script(&state.script()));
+            self.toolbar_state = Some(state);
+        }
+    }
+
+    fn create_toolbar(&self) -> Task<Message> {
+        let Some(window) = self.window else {
+            return Task::none();
+        };
+        let bounds = Bounds {
+            x: 0.0,
+            y: -f64::from(TOOLBAR_HEIGHT),
+            width: f64::from(self.size.width),
+            height: f64::from(TOOLBAR_HEIGHT),
+        };
+        window::run(window, move |window| {
+            let tx = event_channel().tx.clone();
+            let view = WryEngine::new_ui(
+                &Parent(window),
+                &toolbar::html(),
+                bounds,
+                toolbar::BACKGROUND,
+                move |event| {
+                    let _ = tx.unbounded_send((TOOLBAR_ID, event));
+                },
+            )?;
+            TOOLBAR.with_borrow_mut(|t| *t = Some(view));
+            Ok(())
+        })
+        .map(Message::ToolbarCreated)
+    }
+
+    /// A command from a toolbar button.
+    fn toolbar_command(&mut self, command: &str) -> Task<Message> {
+        let message = match command {
+            "ready" => {
+                // Send everything again now that it can be shown.
+                self.toolbar_state = Some(toolbar::State {
+                    loading: true,
+                    menu_open: true,
+                    ..toolbar::State::default()
+                });
+                return Task::none();
+            }
+            "enter" => {
+                self.toolbar_hover = true;
+                self.hover_since = None;
+                return Task::none();
+            }
+            "leave" => {
+                self.toolbar_hover = false;
+                self.hover_since = None;
+                return Task::none();
+            }
+            "menu" => Message::OpenOverlay(Overlay::AppMenu),
+            "bookmarks" => Message::OpenOverlay(Overlay::Bookmarks),
+            "sidebar" => Message::ToggleSidebar,
+            "back" => Message::Back,
+            "forward" => Message::Forward,
+            "reload" | "stop" => Message::Reload,
+            "drag" => Message::WindowDrag,
+            "min" => Message::WindowMinimize,
+            "max" => Message::WindowMaximize,
+            "close" => Message::WindowClose,
+            other => match other
+                .strip_prefix("open:")
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|n| self.bookmarks.items().get(n))
+            {
+                Some(mark) => Message::OpenBookmark(mark.url.clone()),
+                None => return Task::none(),
+            },
+        };
+        self.handle(message)
     }
 
     fn left_inset(&self) -> f32 {
@@ -663,11 +855,15 @@ impl Browser {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         if std::env::var_os("RBZ_DEBUG").is_some()
-            && !matches!(message, Message::Favicon(..) | Message::PumpPlatform)
+            && !matches!(
+                message,
+                Message::Favicon(..) | Message::PumpPlatform | Message::ToolbarFrame
+            )
         {
             eprintln!("rbz: {} message {message:?}", debug_ms());
         }
         let task = self.handle(message);
+        self.sync_toolbar();
         let icons = self.request_favicons();
         Task::batch([task, icons])
     }
@@ -704,7 +900,24 @@ impl Browser {
             }
             Message::WindowReady(Some(id)) => {
                 self.window = Some(id);
-                return self.activate(self.active);
+                let page = self.activate(self.active);
+                // The toolbar is made after the first page, so it is above it.
+                return page.chain(self.create_toolbar());
+            }
+            Message::ToolbarCreated(Ok(())) => self.place_toolbar(),
+            Message::ToolbarCreated(Err(err)) => {
+                eprintln!("rbz: toolbar failed: {err}");
+            }
+            Message::ToolbarFrame => {}
+            Message::Engine(TOOLBAR_ID, event) => {
+                return match event {
+                    EngineEvent::Ui(command) => self.toolbar_command(&command),
+                    EngineEvent::Shortcut(name) => match named_shortcut(&name) {
+                        Some(message) => self.handle(message),
+                        None => Task::none(),
+                    },
+                    _ => Task::none(),
+                };
             }
             Message::WebviewCreated(id, result) => match result {
                 Ok(()) => {
@@ -723,6 +936,8 @@ impl Browser {
                         let bounds = self.page_bounds();
                         with_engine(id, |e| e.set_bounds(bounds));
                     }
+                    // New webviews go on top; keep the toolbar above them.
+                    with_toolbar(|t| t.bring_to_front());
                     self.unload_old_tabs();
                     self.error = None;
                 }
@@ -736,6 +951,7 @@ impl Browser {
                     self.size = size;
                     let bounds = self.page_bounds();
                     with_engine(self.active, |e| e.set_bounds(bounds));
+                    self.place_toolbar();
                 }
             }
             Message::AddressChanged(value) => {
@@ -1002,10 +1218,10 @@ impl Browser {
                 }
             }
             Message::ToolbarHover(hover) => {
-                if hover != self.toolbar_hover {
-                    self.toolbar_hover = hover;
-                    self.relayout();
+                if hover && !self.toolbar_hover {
+                    self.hover_since = Some(Instant::now());
                 }
+                self.toolbar_hover = hover;
             }
             Message::ToggleSidebar => {
                 self.close_overlay();
@@ -1216,6 +1432,7 @@ impl Browser {
                     None => Task::none(),
                 };
             }
+            EngineEvent::Ui(_) => {}
         }
         if let Some((url, title)) = visit {
             self.history.record_visit(&url, &title);
@@ -1492,23 +1709,22 @@ impl Browser {
             body = body.push(sidebar);
         }
         let body = body.push(page).height(Length::Fill);
-        // The toolbar, or in compact mode a thin strip at the top edge that
-        // drops the toolbar down when the mouse reaches it.
-        let top: Element<'_, Message> = if self.toolbar_shown() {
-            let toolbar = self.toolbar();
-            if self.settings.compact_toolbar {
-                mouse_area(toolbar)
-                    .on_enter(Message::ToolbarHover(true))
-                    .on_exit(Message::ToolbarHover(false))
-                    .into()
-            } else {
-                toolbar
-            }
-        } else {
+        // The toolbar is a webview of its own drawn over this space. In
+        // compact mode only a thin strip shows here, which drops the toolbar
+        // down over the page when the mouse reaches it.
+        let top: Element<'_, Message> = if self.settings.compact_toolbar {
             mouse_area(container(text("")).width(Length::Fill).height(PAGE_MARGIN))
                 .on_enter(Message::ToolbarHover(true))
                 .on_move(|_| Message::ToolbarHover(true))
                 .into()
+        } else {
+            mouse_area(
+                container(text(""))
+                    .width(Length::Fill)
+                    .height(TOOLBAR_HEIGHT),
+            )
+            .on_press(Message::WindowDrag)
+            .into()
         };
         let base = container(column![top, body])
             .width(Length::Fill)
@@ -1535,98 +1751,6 @@ impl Browser {
             }
             None => base.into(),
         }
-    }
-
-    /// The top bar: menu, sidebar toggle, navigation, bookmarks, and the
-    /// window buttons. Its empty space moves the window.
-    fn toolbar(&self) -> Element<'_, Message> {
-        let loading = self.active_tab().is_some_and(|t| t.loading);
-        let mut bar = row![
-            toggle_svg_button(
-                icons::dots(),
-                Message::OpenOverlay(Overlay::AppMenu),
-                self.overlay == Some(Overlay::AppMenu)
-            ),
-            toggle_svg_button(icons::sidebar(), Message::ToggleSidebar, false),
-            container(text("")).width(6),
-            svg_button(icons::back(), Message::Back),
-            svg_button(icons::forward(), Message::Forward),
-            svg_button(
-                if loading {
-                    icons::close()
-                } else {
-                    icons::reload()
-                },
-                Message::Reload
-            ),
-            container(text("")).width(8),
-        ]
-        .spacing(2)
-        .align_y(iced::Alignment::Center);
-
-        // As many bookmarks as fit; the rest are in the bookmarks list.
-        let fixed = 6.0 * 34.0 + 14.0 + 130.0 + 3.0 * 46.0 + 40.0;
-        let mut room = self.size.width - fixed;
-        for mark in self.bookmarks.items() {
-            let label: String = mark.label().chars().take(20).collect();
-            let width = 34.0 + 6.5 * label.chars().count() as f32;
-            if width > room {
-                break;
-            }
-            room -= width + 2.0;
-            bar = bar.push(
-                button(
-                    row![
-                        self.favicon(&mark.url, 14.0, true),
-                        text(label).size(12).wrapping(Wrapping::None)
-                    ]
-                    .spacing(6)
-                    .align_y(iced::Alignment::Center),
-                )
-                .padding([5, 8])
-                .on_press(Message::OpenBookmark(mark.url.clone()))
-                .style(|_, status| tab_style(false, status)),
-            );
-        }
-        let drag_area = mouse_area(
-            container(text(""))
-                .width(Length::Fill)
-                .height(TOOLBAR_HEIGHT),
-        )
-        .on_press(Message::WindowDrag)
-        .on_double_click(Message::WindowMaximize);
-        let all = button(
-            row![
-                iced::widget::svg(icons::folder())
-                    .width(15)
-                    .height(15)
-                    .style(|_, _| iced::widget::svg::Style { color: Some(TEXT) }),
-                text("Bookmarks").size(12)
-            ]
-            .spacing(6)
-            .align_y(iced::Alignment::Center),
-        )
-        .padding([5, 8])
-        .on_press(Message::OpenOverlay(Overlay::Bookmarks))
-        .style({
-            let open = self.overlay == Some(Overlay::Bookmarks);
-            move |_, status| tab_style(open, status)
-        });
-        let bar = bar.push(drag_area).push(all).push(
-            row![
-                window_button(icons::minimize(), Message::WindowMinimize, false),
-                window_button(icons::maximize(), Message::WindowMaximize, false),
-                window_button(icons::close(), Message::WindowClose, true),
-            ]
-            .spacing(0),
-        );
-        container(bar)
-            .height(TOOLBAR_HEIGHT)
-            .width(Length::Fill)
-            .padding(iced::Padding::ZERO.left(6.0))
-            .center_y(TOOLBAR_HEIGHT)
-            .style(|_| container::background(SIDEBAR_BG))
-            .into()
     }
 
     /// The ⋯ menu.
@@ -2081,7 +2205,14 @@ impl Browser {
         } else {
             Subscription::none()
         };
+        // Frames only while the toolbar slides, or waits for the mouse.
+        let frames = if self.slide.is_some() || self.hover_since.is_some() {
+            iced::time::every(Duration::from_millis(8)).map(|_| Message::ToolbarFrame)
+        } else {
+            Subscription::none()
+        };
         Subscription::batch([
+            frames,
             window::resize_events().map(|(id, size)| Message::Resized(id, size)),
             Subscription::run(engine_events),
             iced::event::listen_with(|event, status, _window| {
@@ -2282,10 +2413,6 @@ fn popup<'a>(content: impl Into<Element<'a, Message>>, width: f32) -> Element<'a
     .into()
 }
 
-fn svg_button(icon: iced::widget::svg::Handle, message: Message) -> Element<'static, Message> {
-    toggle_svg_button(icon, message, false)
-}
-
 fn toggle_svg_button(
     icon: iced::widget::svg::Handle,
     message: Message,
@@ -2302,41 +2429,6 @@ fn toggle_svg_button(
     .padding(8)
     .on_press(message)
     .style(move |_, status| tab_style(active, status))
-    .into()
-}
-
-/// Minimize, maximize and close. Close turns red on hover, as on Windows.
-fn window_button(
-    icon: iced::widget::svg::Handle,
-    message: Message,
-    danger: bool,
-) -> Element<'static, Message> {
-    button(
-        iced::widget::svg(icon)
-            .width(14)
-            .height(14)
-            .style(|_, _| iced::widget::svg::Style {
-                color: Some(DIM_TEXT),
-            }),
-    )
-    .width(28)
-    .height(28)
-    .padding(7)
-    .on_press(message)
-    .style(move |_, status| {
-        let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        let background = match (hover, danger) {
-            (true, true) => Some(Color::from_rgb(0.78, 0.17, 0.17)),
-            (true, false) => Some(FIELD_BG),
-            _ => None,
-        };
-        button::Style {
-            background: background.map(Background::Color),
-            text_color: TEXT,
-            border: Border::default().rounded(6),
-            ..button::Style::default()
-        }
-    })
     .into()
 }
 
