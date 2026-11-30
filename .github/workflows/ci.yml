@@ -134,6 +134,12 @@ jobs:
             foreach ($yy in @(8, 14, $y)) { $pt = ToScreen $x $yy; [Win]::SetCursorPos($pt.X, $pt.Y) | Out-Null; Start-Sleep -Milliseconds 120 }
             Start-Sleep -Milliseconds 200
           }
+          function ClickClient($x, $y) {
+            for ($i = 3; $i -ge 0; $i--) { $pt = ToScreen ($x - 6 * $i) ($y + 4 * $i); [Win]::SetCursorPos($pt.X, $pt.Y) | Out-Null; Start-Sleep -Milliseconds 60 }
+            Start-Sleep -Milliseconds 150
+            [Win]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80
+            [Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+          }
           function ClickTop($fromRight) {
             $c = New-Object RECT; $null = [Win]::GetClientRect($p.MainWindowHandle, [ref]$c)
             Glide ($c.Right - $fromRight) 20
