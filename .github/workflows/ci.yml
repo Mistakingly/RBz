@@ -71,6 +71,7 @@ jobs:
             $t += 1; $lines += "V`t$t`t$u"; $lines += "T`t$t`tPage $t"
           }
           $lines -join "`n" | Out-File -Encoding utf8NoBOM (Join-Path $dir "history.tsv")
+          $env:RBZ_DEBUG = "1"
           $p = Start-Process target/debug/rbz.exe -PassThru `
             -RedirectStandardOutput smoke/stdout.txt -RedirectStandardError smoke/stderr.txt
           Start-Sleep 15
@@ -129,6 +130,7 @@ jobs:
             [Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
           }
           [System.Windows.Forms.SendKeys]::SendWait("{ESC}"); Start-Sleep 1
+          Shot "before-buttons"
           $null = [Win]::GetWindowRect($p.MainWindowHandle, [ref]$r); "rect before: $($r.Left),$($r.Top) $($r.Right),$($r.Bottom) zoomed=$([Win]::IsZoomed($p.MainWindowHandle))"
           ClickClient 207 20; Start-Sleep 2
           $null = [Win]::GetWindowRect($p.MainWindowHandle, [ref]$r); "after maximize click: $($r.Left),$($r.Top) $($r.Right),$($r.Bottom) zoomed=$([Win]::IsZoomed($p.MainWindowHandle))"
@@ -147,7 +149,7 @@ jobs:
           Start-Sleep 2
           Get-Content smoke/status.txt, smoke/stderr.txt, smoke/stdout.txt
           # Print small copies of the screenshots so they can be read from the job log.
-          foreach ($name in @("after-30s", "ctrl-t-you", "address-you", "zoom-find")) {
+          foreach ($name in @("after-30s", "zoom-find", "before-buttons")) {
             $img = [System.Drawing.Image]::FromFile("$PWD/smoke/$name.png")
             $small = New-Object System.Drawing.Bitmap $img, 800, ([int](800 * $img.Height / $img.Width))
             $ms = New-Object System.IO.MemoryStream

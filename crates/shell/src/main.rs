@@ -572,6 +572,11 @@ impl Browser {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if std::env::var_os("RBZ_DEBUG").is_some()
+            && !matches!(message, Message::Favicon(..) | Message::PumpPlatform)
+        {
+            eprintln!("rbz: message {message:?}");
+        }
         let task = self.handle(message);
         let icons = self.request_favicons();
         Task::batch([task, icons])
