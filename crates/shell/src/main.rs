@@ -1706,7 +1706,14 @@ impl Browser {
         );
         let mut body = row![west];
         if !self.hide_sidebar {
-            body = body.push(sidebar);
+            // The sidebar always starts below the toolbar, so the toolbar
+            // only slides over the page, like Zen.
+            let below_toolbar = if self.settings.compact_toolbar {
+                TOOLBAR_HEIGHT - PAGE_MARGIN
+            } else {
+                0.0
+            };
+            body = body.push(container(sidebar).padding(iced::Padding::ZERO.top(below_toolbar)));
         }
         let body = body.push(page).height(Length::Fill);
         // The toolbar is a webview of its own drawn over this space. In
