@@ -339,7 +339,7 @@ jobs:
               Out-File -Encoding utf8NoBOM (Join-Path $cfg "settings.tsv")
             $env:APPDATA = Join-Path $root "Roaming"; $env:LOCALAPPDATA = Join-Path $root "Local"
             $env:RBZ_DEBUG = "1"
-            $procs[$who[0]] = Start-Process target/debug/rbz.exe -PassThru `
+            $procs[$who[0]] = Start-Process target/debug/rbz.exe -PassThru -NoNewWindow `
               -RedirectStandardOutput "smoke/live-$($who[0]).out" -RedirectStandardError "smoke/live-$($who[0]).err"
             Start-Sleep 12
           }
@@ -354,8 +354,11 @@ jobs:
           Shot "live"
           "relay requests:"; Get-Content smoke/relay.txt | Select-String "v/" | Select-Object -Last 5
           "frames stored: $((Get-Content smoke/relay.txt | Select-String 'PUT /rbz/[0-9a-f]+v/').Count)"
-          Select-String -Path smoke/live-B.err -Pattern "PartnerTab|FrameFetched|StopLive|error" | Select-Object -First 5 | ForEach-Object { $_.Line.Substring(0, [Math]::Min(160, $_.Line.Length)) }
-          Select-String -Path smoke/live-A.err -Pattern "picture|failed" | Select-Object -First 5 | ForEach-Object { $_.Line }
+          foreach ($who in @("A", "B")) {
+            "--- $who"
+            Get-Content "smoke/live-$who.err" | Where-Object { $_ -notmatch "ShareTick|ShareResult|FrameTick|Favicon|ToolbarFrame" } |
+              Select-Object -Last 25 | ForEach-Object { "live-${who}: " + $_.Substring(0, [Math]::Min(170, $_.Length)) }
+          }
           Stop-Process $a, $b, $relay -Force -ErrorAction SilentlyContinue
           foreach ($name in @("live-before", "live")) {
             $img = [System.Drawing.Image]::FromFile("$PWD/smoke/$name.png")

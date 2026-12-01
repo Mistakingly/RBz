@@ -1599,7 +1599,12 @@ impl Browser {
                     private: false,
                     busy: false,
                 });
-                self.cover_page();
+                // Their picture takes the page's place.
+                self.snapshot = None;
+                with_engine(self.active, |e| {
+                    e.focus_parent();
+                    e.set_visible(false);
+                });
                 self.share_sent = None;
                 return self.share();
             }
