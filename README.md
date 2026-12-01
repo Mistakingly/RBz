@@ -46,6 +46,29 @@ The browsers meet on a free Firebase Realtime Database. Everything is encrypted 
 
 The room's address is derived from the pairing code, so only someone with the code can find it, and only someone with the code can read what's in it.
 
+## Importing from other browsers
+
+Settings › Data › **Import from another browser** brings over history,
+bookmarks, saved passwords and cookies (so you stay signed in) from Chrome,
+Edge, Opera, Opera GX, Brave, Vivaldi, Firefox, Zen, LibreWolf, Floorp and
+Waterfox. Nothing in the other browser is changed: each database is copied
+first. The reading lives in its own crate, `crates/import` (`rbz-import`).
+
+- **Passwords** are saved into WebView2's own password manager, which fills
+  them in on sign-in pages. WebView2 keeps that store locked while it runs,
+  so they are added the next time RBz starts (there is a Restart button);
+  until then they wait in `%APPDATA%\RBz\pending-logins.bin`, encrypted for
+  your Windows account.
+- **Chrome 127+** locks new passwords and cookies to Chrome itself
+  ("app-bound encryption"), so RBz can't read those. Export the passwords
+  from Google Password Manager › Settings › Export passwords and use
+  *Import passwords from a CSV file*, then delete the CSV. Chrome cookies
+  that are locked mean signing in to those sites again. Firefox and Zen have
+  no such lock, so their sign-ins come over directly.
+- Close Chrome-based browsers completely before importing their cookies:
+  they keep the cookie file locked while open.
+- A Firefox or Zen primary password is asked for when one is set.
+
 ## Build and run
 
 You need Rust 1.92 or newer.
