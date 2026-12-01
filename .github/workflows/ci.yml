@@ -350,7 +350,7 @@ jobs:
           Start-Sleep 8
           Shot "live-before"
           # Sam clicks Anna's tab, under "Anna's tabs" in his sidebar.
-          Click $b.MainWindowHandle 100 210; Start-Sleep 12
+          Click $b.MainWindowHandle 110 240; Start-Sleep 12
           Shot "live"
           "relay requests:"; Get-Content smoke/relay.txt | Select-String "v/" | Select-Object -Last 5
           "frames stored: $((Get-Content smoke/relay.txt | Select-String 'PUT /rbz/[0-9a-f]+v/').Count)"
