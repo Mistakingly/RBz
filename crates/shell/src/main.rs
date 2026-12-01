@@ -1183,6 +1183,8 @@ impl Browser {
                     | Message::ShareTick
                     | Message::ShareResult(..)
                     | Message::FrameTick
+                    | Message::FrameFetched(..)
+                    | Message::Engine(_, EngineEvent::Frame(_))
             )
         {
             eprintln!("rbz: {} message {message:?}", debug_ms());
