@@ -76,6 +76,40 @@ const FIND_SCRIPT: &str = r#"(function (q, back, restart) {
   window.ipc.postMessage('rbz-find:' + count);
 })"#;
 
+/// Reports the user's plays, pauses and seeks on the page's main (largest)
+/// video, and lets the shell play, pause and seek it, for watching together.
+const MEDIA_SCRIPT: &str = r#"(function () {
+  if (window.__rbzMedia) return;
+  window.__rbzMedia = true;
+  let quietUntil = 0;
+  const pick = () => {
+    let best = null, area = 0;
+    for (const v of document.querySelectorAll('video')) {
+      const r = v.getBoundingClientRect();
+      if (r.width * r.height > area) { area = r.width * r.height; best = v; }
+    }
+    return best;
+  };
+  const send = (kind, v) => window.ipc.postMessage(
+    'rbz-media:' + kind + ' ' + (v.paused ? 1 : 0) + ' ' + v.currentTime.toFixed(2));
+  for (const kind of ['play', 'pause', 'seeked']) {
+    document.addEventListener(kind, e => {
+      const v = pick();
+      if (e.target === v && Date.now() > quietUntil) send(kind, v);
+    }, true);
+  }
+  window.rbzMediaApply = (paused, time) => {
+    const v = pick();
+    if (!v) return;
+    quietUntil = Date.now() + 1000;
+    if (Math.abs(v.currentTime - time) > (paused ? 0.3 : 1.5)) v.currentTime = time;
+    if (paused && !v.paused) v.pause();
+    if (!paused && v.paused) v.play().catch(() => {});
+    send('applied', v);
+  };
+  window.rbzMediaState = () => { const v = pick(); if (v) send('state', v); };
+})();"#;
+
 /// A JavaScript string literal for `text`.
 pub fn js_string(text: &str) -> String {
     let mut out = String::from("\"");
@@ -177,6 +211,8 @@ impl WryEngine {
                             ipc_tx(EngineEvent::Shortcut(key.to_string()));
                         } else if let Some(count) = body.strip_prefix("rbz-find:") {
                             ipc_tx(EngineEvent::FindResult(count.parse().unwrap_or(0)));
+                        } else if let Some(media) = body.strip_prefix("rbz-media:") {
+                            ipc_tx(EngineEvent::Media(media.to_string()));
                         } else if let Some(url) = body.strip_prefix("rbz-url:") {
                             ipc_tx(EngineEvent::UrlChanged(url.to_string()));
                         }
@@ -286,6 +322,38 @@ impl WryEngine {
     pub fn playing_audio(&self) -> bool {
         #[cfg(windows)]
         return crate::windows::playing_audio(&self.view);
+        #[cfg(not(windows))]
+        false
+    }
+
+    /// Starts reporting the main video's plays, pauses and seeks as
+    /// [`EngineEvent::Media`], and asks for its current state.
+    pub fn watch_media(&self) {
+        let _ = self.view.evaluate_script(MEDIA_SCRIPT);
+        let _ = self
+            .view
+            .evaluate_script("window.rbzMediaState && window.rbzMediaState()");
+    }
+
+    /// Plays or pauses the main video at `time` seconds.
+    pub fn apply_media(&self, paused: bool, time: f64) {
+        let _ = self.view.evaluate_script(&format!(
+            "{MEDIA_SCRIPT}; window.rbzMediaApply({paused}, {time:.2})"
+        ));
+    }
+
+    /// Takes a picture of the page for live view, delivered as
+    /// [`EngineEvent::Frame`]. Returns false where that isn't possible.
+    pub fn capture_frame(&self) -> bool {
+        #[cfg(windows)]
+        {
+            let events = Rc::clone(&self.events);
+            crate::windows::capture_png(&self.view, move |png| {
+                if !png.is_empty() {
+                    events(EngineEvent::Frame(png));
+                }
+            })
+        }
         #[cfg(not(windows))]
         false
     }

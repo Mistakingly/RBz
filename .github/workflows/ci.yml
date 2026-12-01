@@ -274,6 +274,98 @@ jobs:
             [Convert]::ToBase64String($ms.ToArray())
             "SCREENSHOT-$name-END"
           }
+      - name: Live view between two browsers
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public struct POINT { public int X, Y; }
+          public static class W2 {
+            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e);
+            [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+            [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool r);
+          }
+          "@
+          function Shot($name) {
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("smoke/$name.png")
+          }
+          function Click($h, $x, $y) {
+            for ($i = 3; $i -ge 0; $i--) {
+              $pt = New-Object POINT; $pt.X = $x - 6 * $i; $pt.Y = $y + 4 * $i
+              $null = [W2]::ClientToScreen($h, [ref]$pt); [W2]::SetCursorPos($pt.X, $pt.Y) | Out-Null
+              Start-Sleep -Milliseconds 60
+            }
+            Start-Sleep -Milliseconds 150
+            [W2]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80
+            [W2]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+          }
+          New-Item -ItemType Directory -Force smoke | Out-Null
+          # A stand-in for the Firebase relay, with the same REST paths.
+          @'
+          import http.server, json, re, sys
+          store = {}
+          class H(http.server.BaseHTTPRequestHandler):
+              def log_message(self, *a): sys.stderr.write(self.command + " " + self.path + "\n"); sys.stderr.flush()
+              def do_PUT(self):
+                  m = re.fullmatch(r"/rbz/([0-9a-fv]+)/([0-9a-f]+)\.json", self.path)
+                  body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                  if not m: self.send_response(400); self.end_headers(); return
+                  store.setdefault(m[1], {})[m[2]] = json.loads(body)
+                  sys.stderr.write("  stored %d bytes\n" % len(body))
+                  self.send_response(200); self.end_headers(); self.wfile.write(body)
+              def do_GET(self):
+                  m = re.fullmatch(r"/rbz/([0-9a-fv]+)(?:/([0-9a-f]+))?\.json", self.path)
+                  value = None
+                  if m: value = store.get(m[1]) if not m[2] else store.get(m[1], {}).get(m[2])
+                  out = json.dumps(value).encode()
+                  self.send_response(200); self.end_headers(); self.wfile.write(out)
+          http.server.HTTPServer(("127.0.0.1", 8766), H).serve_forever()
+          '@ -replace '(?m)^          ', '' | Out-File -Encoding utf8NoBOM smoke/relay.py
+          $relay = Start-Process python -ArgumentList "smoke/relay.py" -PassThru -RedirectStandardError smoke/relay.txt
+          $code = "rbz-" + [Convert]::ToBase64String([byte[]](1..24)).Replace("+", "-").Replace("/", "_")
+          $procs = @{}
+          foreach ($who in @(@("A", "Anna", "aaaa0001", "https://example.com/"), @("B", "Sam", "bbbb0002", "https://example.org/"))) {
+            $root = Join-Path $env:RUNNER_TEMP "rbz-$($who[0])"
+            $cfg = Join-Path $root "Roaming\RBz"; New-Item -ItemType Directory -Force $cfg | Out-Null
+            "a`t$($who[3])`tPage" | Out-File -Encoding utf8NoBOM (Join-Path $cfg "session.tsv")
+            "share_relay`thttp://127.0.0.1:8766`nshare_code`t$code`nshare_device`t$($who[2])`nshare_name`t$($who[1])`n" |
+              Out-File -Encoding utf8NoBOM (Join-Path $cfg "settings.tsv")
+            $env:APPDATA = Join-Path $root "Roaming"; $env:LOCALAPPDATA = Join-Path $root "Local"
+            $env:RBZ_DEBUG = "1"
+            $procs[$who[0]] = Start-Process target/debug/rbz.exe -PassThru `
+              -RedirectStandardOutput "smoke/live-$($who[0]).out" -RedirectStandardError "smoke/live-$($who[0]).err"
+            Start-Sleep 12
+          }
+          $a = $procs["A"]; $b = $procs["B"]; $a.Refresh(); $b.Refresh()
+          # Side by side, so both pages are on screen.
+          $null = [W2]::MoveWindow($a.MainWindowHandle, 0, 0, 640, 720, $true)
+          $null = [W2]::MoveWindow($b.MainWindowHandle, 384, 0, 640, 720, $true)
+          Start-Sleep 8
+          Shot "live-before"
+          # Sam clicks Anna's tab, under "Anna's tabs" in his sidebar.
+          Click $b.MainWindowHandle 100 210; Start-Sleep 12
+          Shot "live"
+          "relay requests:"; Get-Content smoke/relay.txt | Select-String "v/" | Select-Object -Last 5
+          "frames stored: $((Get-Content smoke/relay.txt | Select-String 'PUT /rbz/[0-9a-f]+v/').Count)"
+          Select-String -Path smoke/live-B.err -Pattern "PartnerTab|FrameFetched|StopLive|error" | Select-Object -First 5 | ForEach-Object { $_.Line.Substring(0, [Math]::Min(160, $_.Line.Length)) }
+          Select-String -Path smoke/live-A.err -Pattern "picture|failed" | Select-Object -First 5 | ForEach-Object { $_.Line }
+          Stop-Process $a, $b, $relay -Force -ErrorAction SilentlyContinue
+          foreach ($name in @("live-before", "live")) {
+            $img = [System.Drawing.Image]::FromFile("$PWD/smoke/$name.png")
+            $small = New-Object System.Drawing.Bitmap $img, 800, ([int](800 * $img.Height / $img.Width))
+            $ms = New-Object System.IO.MemoryStream
+            $small.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+            "SCREENSHOT-$name-BEGIN"
+            [Convert]::ToBase64String($ms.ToArray())
+            "SCREENSHOT-$name-END"
+          }
       - uses: actions/upload-artifact@v4
         if: always()
         with:

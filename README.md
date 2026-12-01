@@ -19,6 +19,8 @@ Each CI run builds a ready-to-run `rbz.exe`. Open the repository's **Actions** t
 
 Two RBz browsers can see each other's open tabs: which tab the other person is looking at, whether it's playing sound, and whether their browser is open. Their tabs appear under yours in the sidebar; click one to open it. Sharing is off until you set it up, the "Sharing tabs" button at the bottom of the sidebar pauses it, and right-clicking a tab lets you keep it private.
 
+Click one of their tabs to watch it live: their current tab appears in place of your page, updated a couple of times a second, and their sidebar shows that you're watching. If it's a video (YouTube, Vimeo or a video file), you watch it together instead: it opens for you too and stays in sync, so a play, pause or skip on either side happens for both of you.
+
 The browsers meet on a free Firebase Realtime Database. Everything is encrypted with your pairing code before it is sent, so the database only holds unreadable data. One-time setup:
 
 1. Open https://console.firebase.google.com, choose **Create a project**, name it (for example `rbz`) and turn off Google Analytics.

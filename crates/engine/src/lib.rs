@@ -39,6 +39,13 @@ pub enum EngineEvent {
     /// A picture of the page, as PNG bytes, asked for with
     /// [`Engine::capture`]. Empty when the capture failed.
     Snapshot(Vec<u8>),
+    /// A PNG picture of the page for live view (see
+    /// [`WryEngine::capture_frame`]).
+    Frame(Vec<u8>),
+    /// The page's main video was played, paused or seeked by the user (or
+    /// its state was asked for): `<play|pause|seeked|state> <paused 0/1>
+    /// <seconds>`. See [`WryEngine::watch_media`].
+    Media(String),
     /// How many matches the last [`Engine::find`] has on the page.
     FindResult(u32),
     /// A command from a browser-UI webview (see [`WryEngine::new_ui`]).

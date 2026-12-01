@@ -250,6 +250,39 @@ struct Browser {
     share_busy: bool,
     share_sent: Option<(String, Instant)>,
     window_focused: bool,
+    /// Watching a video together with the other browser.
+    together: Option<Together>,
+    /// Watching the other browser's tab live.
+    live: Option<LiveView>,
+    /// Whether a live view picture is being taken or sent.
+    frame_busy: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Together {
+    device: String,
+    name: String,
+    /// Our tab with the video.
+    tab: TabId,
+    /// Whether we started it (by clicking their video), rather than them.
+    started_here: bool,
+    /// Our last play, pause or seek, which the other side follows.
+    mine: Option<partner::Media>,
+    /// Their last action we have applied, and one waiting to apply.
+    applied: u64,
+    pending: Option<partner::Media>,
+}
+
+#[derive(Debug, Clone)]
+struct LiveView {
+    device: String,
+    name: String,
+    title: String,
+    url: String,
+    picture: Option<iced::widget::image::Handle>,
+    /// They are on a tab they keep private.
+    private: bool,
+    busy: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,7 +389,14 @@ enum Message {
     CopyShareCode,
     ToggleSharePause,
     TogglePrivate(TabId),
-    OpenPartnerTab(String),
+    /// Their tab was clicked: watch it live, or watch its video together.
+    PartnerTab(String, String),
+    StopTogether,
+    StopLive,
+    OpenLivePage,
+    FrameTick,
+    FrameSent(Result<(), String>),
+    FrameFetched(Result<Option<partner::Frame>, String>),
     WindowFocus(bool),
 }
 
@@ -623,7 +663,8 @@ impl Browser {
     /// Whether something is drawn where the page is, so the page has to be
     /// swapped for a picture of itself.
     fn page_covered(&self) -> bool {
-        self.command.is_some()
+        self.live.is_some()
+            || self.command.is_some()
             || self.overlay == Some(Overlay::Bookmarks)
             || (self.overlay == Some(Overlay::AppMenu) && self.hide_sidebar)
     }
@@ -827,6 +868,10 @@ impl Browser {
             paused: self.settings.share_paused,
             focused: self.window_focused,
             tabs,
+            device: String::new(),
+            watching: self.live.as_ref().map(|l| l.device.clone()),
+            together: self.together.as_ref().map(|t| t.device.clone()),
+            media: self.together.as_ref().and_then(|t| t.mine),
         };
         let content = partner::serialize(&me);
         let send = match &self.share_sent {
@@ -846,6 +891,178 @@ impl Browser {
         });
         Task::perform(rx, |result| {
             Message::ShareResult(result.unwrap_or_else(|_| Err("stopped".into())))
+        })
+    }
+
+    fn stop_live(&mut self) {
+        if self.live.take().is_some() {
+            self.share_sent = None;
+            self.uncover_page();
+        }
+    }
+
+    /// The names of the people watching our tab live right now.
+    fn watchers(&self) -> Vec<&str> {
+        let now = partner::now();
+        let me = self.settings.share_device.as_str();
+        self.partners
+            .iter()
+            .filter(|p| p.online(now) && p.watching.as_deref() == Some(me))
+            .map(|p| p.name.as_str())
+            .collect()
+    }
+
+    /// Keeps a watch together session going: joins one the other side
+    /// started, ends it when they leave, and follows their plays, pauses
+    /// and seeks.
+    fn sync_together(&mut self) {
+        let now = partner::now();
+        let me = self.settings.share_device.clone();
+        if self.together.is_none() && !self.settings.share_paused {
+            // They started watching our video with us: join with our tab.
+            if let Some(p) = self
+                .partners
+                .iter()
+                .find(|p| p.online(now) && p.together.as_deref() == Some(me.as_str()))
+            {
+                self.together = Some(Together {
+                    device: p.device.clone(),
+                    name: p.name.clone(),
+                    tab: self.active,
+                    started_here: false,
+                    mine: None,
+                    applied: 0,
+                    pending: None,
+                });
+                with_engine(self.active, |e| e.watch_media());
+            }
+        }
+        let Some(together) = &mut self.together else {
+            return;
+        };
+        let other = self.partners.iter().find(|p| p.device == together.device);
+        let left = match other {
+            None => true,
+            Some(p) => {
+                !p.online(now)
+                    || (!together.started_here && p.together.as_deref() != Some(me.as_str()))
+            }
+        };
+        if left {
+            self.together = None;
+            self.share_sent = None;
+            return;
+        }
+        if let Some(media) = other.and_then(|p| p.media)
+            && media.at > together.applied
+            && media.at > together.mine.map_or(0, |m| m.at)
+        {
+            together.pending = Some(media);
+        }
+        if let Some(media) = together.pending {
+            let time = media.position(partner::now_ms());
+            with_engine(together.tab, |e| e.apply_media(media.paused, time));
+        }
+    }
+
+    /// A play, pause, seek or state report from a page's video.
+    fn media_report(&mut self, id: TabId, report: &str) -> Task<Message> {
+        let Some(together) = &mut self.together else {
+            return Task::none();
+        };
+        if together.tab != id {
+            return Task::none();
+        }
+        let mut parts = report.split(' ');
+        let kind = parts.next().unwrap_or("");
+        let paused = parts.next() == Some("1");
+        let Some(time) = parts.next().and_then(|t| t.parse::<f64>().ok()) else {
+            return Task::none();
+        };
+        if kind == "applied" {
+            if let Some(pending) = together.pending.take() {
+                together.applied = pending.at;
+            }
+            return Task::none();
+        }
+        // Until we have caught up with them, our own video starting up
+        // (autoplay from 0:00) isn't something for them to follow.
+        if together.started_here && together.applied == 0 {
+            return Task::none();
+        }
+        together.mine = Some(partner::Media {
+            paused,
+            time,
+            at: partner::now_ms(),
+        });
+        self.share()
+    }
+
+    /// Live view: fetches their picture, or takes and sends ours while
+    /// someone watches.
+    fn frame_tick(&mut self) -> Task<Message> {
+        let Some((relay, pairing)) = self.sharing() else {
+            return Task::none();
+        };
+        let mut tasks = Vec::new();
+        if let Some(live) = &mut self.live
+            && !live.busy
+        {
+            live.busy = true;
+            let device = live.device.clone();
+            let (relay, pairing) = (relay.clone(), pairing.clone());
+            let (tx, rx) = iced::futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(partner::fetch_frame(&relay, &pairing, &device));
+            });
+            tasks.push(Task::perform(rx, |r| {
+                Message::FrameFetched(r.unwrap_or_else(|_| Err("stopped".into())))
+            }));
+        }
+        if !self.frame_busy && !self.settings.share_paused && !self.watchers().is_empty() {
+            let private = self.active_tab().is_none_or(|t| t.private);
+            if private {
+                // Tell them it's private instead of showing anything.
+                tasks.push(self.send_frame(Vec::new()));
+            } else {
+                let mut started = false;
+                with_engine(self.active, |e| started = e.capture_frame());
+                self.frame_busy = started;
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    /// Shrinks and sends a live view picture of the active tab.
+    fn send_frame(&mut self, png: Vec<u8>) -> Task<Message> {
+        let Some((relay, pairing)) = self.sharing() else {
+            self.frame_busy = false;
+            return Task::none();
+        };
+        let (title, url) = match self.active_tab() {
+            Some(t) if !t.private && !png.is_empty() => (t.label().to_string(), t.url.clone()),
+            _ => (String::new(), String::new()),
+        };
+        self.frame_busy = true;
+        let device = self.settings.share_device.clone();
+        let (tx, rx) = iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let jpeg = if png.is_empty() {
+                Vec::new()
+            } else {
+                match partner::shrink(&png) {
+                    Some(jpeg) => jpeg,
+                    None => {
+                        let _ = tx.send(Err("could not read the picture".to_string()));
+                        return;
+                    }
+                }
+            };
+            let frame = partner::Frame { title, url, jpeg };
+            let _ = tx.send(partner::send_frame(&relay, &pairing, &device, &frame));
+        });
+        Task::perform(rx, |r| {
+            Message::FrameSent(r.unwrap_or_else(|_| Err("stopped".into())))
         })
     }
 
@@ -938,6 +1155,10 @@ impl Browser {
             return self.unload_tab(id);
         }
         let tab = self.tabs.remove(index);
+        if self.together.as_ref().is_some_and(|t| t.tab == id) {
+            self.together = None;
+            self.share_sent = None;
+        }
         self.remember_closed(tab.url);
         ENGINES.with_borrow_mut(|engines| engines.remove(&id));
         self.save_session();
@@ -956,7 +1177,12 @@ impl Browser {
         if std::env::var_os("RBZ_DEBUG").is_some()
             && !matches!(
                 message,
-                Message::Favicon(..) | Message::PumpPlatform | Message::ToolbarFrame
+                Message::Favicon(..)
+                    | Message::PumpPlatform
+                    | Message::ToolbarFrame
+                    | Message::ShareTick
+                    | Message::ShareResult(..)
+                    | Message::FrameTick
             )
         {
             eprintln!("rbz: {} message {message:?}", debug_ms());
@@ -1298,6 +1524,7 @@ impl Browser {
                     Ok(partners) => {
                         self.partners = partners;
                         self.share_error = None;
+                        self.sync_together();
                     }
                     Err(err) => {
                         // Send everything again once the relay is back.
@@ -1339,7 +1566,80 @@ impl Browser {
                 self.menu = None;
                 self.save_session();
             }
-            Message::OpenPartnerTab(url) => return self.open_tab(url),
+            Message::PartnerTab(device, url) => {
+                let Some(name) = self
+                    .partners
+                    .iter()
+                    .find(|p| p.device == device)
+                    .map(|p| p.name.clone())
+                else {
+                    return Task::none();
+                };
+                self.stop_live();
+                if partner::is_video(&url) {
+                    let task = self.open_tab(url);
+                    self.together = Some(Together {
+                        device,
+                        name,
+                        tab: self.active,
+                        started_here: true,
+                        mine: None,
+                        applied: 0,
+                        pending: None,
+                    });
+                    self.share_sent = None;
+                    return Task::batch([task, self.share()]);
+                }
+                self.live = Some(LiveView {
+                    device,
+                    name,
+                    title: String::new(),
+                    url,
+                    picture: None,
+                    private: false,
+                    busy: false,
+                });
+                self.cover_page();
+                self.share_sent = None;
+                return self.share();
+            }
+            Message::StopTogether => {
+                self.together = None;
+                self.share_sent = None;
+                return self.share();
+            }
+            Message::StopLive => {
+                self.stop_live();
+                return self.share();
+            }
+            Message::OpenLivePage => {
+                let url = self.live.as_ref().map(|l| l.url.clone());
+                self.stop_live();
+                if let Some(url) = url.filter(|u| !u.is_empty()) {
+                    return self.open_tab(url);
+                }
+            }
+            Message::FrameTick => return self.frame_tick(),
+            Message::FrameSent(result) => {
+                self.frame_busy = false;
+                if let Err(err) = result {
+                    eprintln!("rbz: live view picture not sent: {err}");
+                }
+            }
+            Message::FrameFetched(result) => {
+                if let Some(live) = &mut self.live {
+                    live.busy = false;
+                    if let Ok(Some(frame)) = result {
+                        live.private = frame.jpeg.is_empty();
+                        if !live.private {
+                            live.picture =
+                                Some(iced::widget::image::Handle::from_bytes(frame.jpeg));
+                        }
+                        live.title = frame.title;
+                        live.url = frame.url;
+                    }
+                }
+            }
             Message::WindowFocus(focused) => self.window_focused = focused,
             Message::CopyLink => {
                 let url = self.active_tab().map(|t| t.url.clone()).unwrap_or_default();
@@ -1519,6 +1819,13 @@ impl Browser {
         {
             self.apply_zoom(id, url);
         }
+        if matches!(
+            event,
+            EngineEvent::LoadFinished(_) | EngineEvent::UrlChanged(_)
+        ) && self.together.as_ref().is_some_and(|t| t.tab == id)
+        {
+            with_engine(id, |e| e.watch_media());
+        }
         let active = id == self.active;
         let loading = matches!(event, EngineEvent::LoadStarted(_));
         let Some(tab) = self.tab_mut(id) else {
@@ -1592,6 +1899,8 @@ impl Browser {
                 };
             }
             EngineEvent::Ui(_) => {}
+            EngineEvent::Frame(png) => return self.send_frame(png),
+            EngineEvent::Media(report) => return self.media_report(id, &report),
         }
         if let Some((url, title)) = visit {
             self.history.record_visit(&url, &title);
@@ -1800,12 +2109,18 @@ impl Browser {
         if self.sharing().is_some() {
             // Always visible while sharing is set up; click to pause.
             let paused = self.settings.share_paused;
+            let watchers = self.watchers();
             let (label, color) = if paused {
-                ("\u{25CB} Sharing paused", DIM_TEXT)
+                ("\u{25CB} Sharing paused".to_string(), DIM_TEXT)
             } else if self.share_error.is_some() {
-                ("\u{25CF} Sharing (offline)", WARN)
+                ("\u{25CF} Sharing (offline)".to_string(), WARN)
+            } else if !watchers.is_empty() {
+                (
+                    format!("\u{25C9} {} is watching", watchers.join(", ")),
+                    ACCENT,
+                )
             } else {
-                ("\u{25CF} Sharing tabs", ONLINE)
+                ("\u{25CF} Sharing tabs".to_string(), ONLINE)
             };
             bottom = bottom.push(iced::widget::space::horizontal()).push(
                 button(text(label).size(11).color(color))
@@ -1814,6 +2129,23 @@ impl Browser {
                     .style(|_, status| flat_style(status)),
             );
         }
+        // While watching a video together, say so, with a way to stop.
+        let together_bar = self.together.as_ref().map(|t| {
+            container(
+                row![
+                    text(format!("\u{25B6} Watching together with {}", t.name))
+                        .size(12)
+                        .color(ACCENT)
+                        .width(Length::Fill),
+                    button(text("Stop").size(11))
+                        .padding([3, 8])
+                        .on_press(Message::StopTogether)
+                        .style(|_, status| pin_style(false, status)),
+                ]
+                .align_y(iced::Alignment::Center),
+            )
+            .padding([4, 6])
+        });
         // Menu, sidebar toggle and navigation sit at the top of the
         // sidebar, Zen style; the empty space beside them moves the window.
         let loading = self.active_tab().is_some_and(|t| t.loading);
@@ -1856,23 +2188,30 @@ impl Browser {
         if let Some(err) = &self.error {
             sidebar = sidebar.push(text(format!("Engine error: {err}")).size(12));
         }
+        if let Some(bar) = together_bar {
+            sidebar = sidebar.push(bar);
+        }
         sidebar = sidebar.push(bottom);
 
         // The webview is a native surface placed over the empty area on the right.
-        let page: Element<'_, Message> = match (self.page_covered(), &self.snapshot) {
-            (true, Some(snapshot)) => container(
-                iced::widget::image(snapshot.clone())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .content_fit(iced::ContentFit::Fill),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into(),
-            _ => container(text(""))
+        let page: Element<'_, Message> = if let Some(live) = &self.live {
+            self.live_view(live)
+        } else {
+            match (self.page_covered(), &self.snapshot) {
+                (true, Some(snapshot)) => container(
+                    iced::widget::image(snapshot.clone())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .content_fit(iced::ContentFit::Fill),
+                )
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into(),
+                _ => container(text(""))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into(),
+            }
         };
         // Without a system frame, the margins around the page are the
         // window's resize handles.
@@ -2439,7 +2778,7 @@ impl Browser {
                     button(line)
                         .width(Length::Fill)
                         .padding([5, 10])
-                        .on_press(Message::OpenPartnerTab(tab.url.clone()))
+                        .on_press(Message::PartnerTab(other.device.clone(), tab.url.clone()))
                         .style(|_, status| tab_style(false, status)),
                 );
             }
@@ -2455,6 +2794,64 @@ impl Browser {
             list
         ]
         .into()
+    }
+
+    /// Their tab, live, in place of our page.
+    fn live_view<'a>(&self, live: &'a LiveView) -> Element<'a, Message> {
+        let small = |label, message| {
+            button(text(label).size(12))
+                .padding([4, 10])
+                .on_press(message)
+                .style(|_, status| pin_style(false, status))
+        };
+        let title = if live.title.is_empty() {
+            site(&live.url).to_string()
+        } else {
+            live.title.clone()
+        };
+        let header = row![
+            text(format!("\u{25C9} Watching {}", live.name))
+                .size(13)
+                .color(ACCENT),
+            container(
+                text(title)
+                    .size(12)
+                    .color(DIM_TEXT)
+                    .wrapping(Wrapping::None)
+            )
+            .clip(true)
+            .width(Length::Fill),
+            small("Open this page", Message::OpenLivePage),
+            small("Stop watching", Message::StopLive),
+        ]
+        .spacing(10)
+        .align_y(iced::Alignment::Center);
+        let body: Element<'a, Message> = match (&live.picture, live.private) {
+            (_, true) => container(
+                text(format!("{} is on a private tab.", live.name))
+                    .size(14)
+                    .color(DIM_TEXT),
+            )
+            .center(Length::Fill)
+            .into(),
+            (Some(picture), false) => iced::widget::image(picture.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .content_fit(iced::ContentFit::Contain)
+                .into(),
+            (None, false) => container(
+                text(format!("Connecting to {}'s tab\u{2026}", live.name))
+                    .size(14)
+                    .color(DIM_TEXT),
+            )
+            .center(Length::Fill)
+            .into(),
+        };
+        container(column![container(header).padding([6, 10]), body])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(|_| container::background(Color::from_rgb(0.06, 0.06, 0.07)))
+            .into()
     }
 
     /// The tab sharing part of Settings.
@@ -2601,11 +2998,20 @@ impl Browser {
             Subscription::none()
         };
         // Tab sharing checks in every 5 seconds while it is set up.
-        let share = if self.sharing().is_some() {
-            iced::time::every(Duration::from_secs(5)).map(|_| Message::ShareTick)
-        } else {
-            Subscription::none()
+        // Every second while watching together or live, so it keeps up.
+        let busy = self.together.is_some() || self.live.is_some() || !self.watchers().is_empty();
+        let share = match (self.sharing().is_some(), busy) {
+            (false, _) => Subscription::none(),
+            (true, false) => iced::time::every(Duration::from_secs(5)).map(|_| Message::ShareTick),
+            (true, true) => iced::time::every(Duration::from_secs(1)).map(|_| Message::ShareTick),
         };
+        // Live view pictures, a few times a second.
+        let frames_live =
+            if self.sharing().is_some() && (self.live.is_some() || !self.watchers().is_empty()) {
+                iced::time::every(Duration::from_millis(600)).map(|_| Message::FrameTick)
+            } else {
+                Subscription::none()
+            };
         let focus = iced::event::listen_with(|event, _, _| match event {
             Event::Window(window::Event::Focused) => Some(Message::WindowFocus(true)),
             Event::Window(window::Event::Unfocused) => Some(Message::WindowFocus(false)),
@@ -2614,6 +3020,7 @@ impl Browser {
         Subscription::batch([
             frames,
             share,
+            frames_live,
             focus,
             window::resize_events().map(|(id, size)| Message::Resized(id, size)),
             Subscription::run(engine_events),
