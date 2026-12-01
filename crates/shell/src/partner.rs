@@ -21,7 +21,7 @@ pub struct SharedTab {
 }
 
 /// What another browser shares.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Partner {
     pub name: String,
     /// When it last wrote its tabs, in seconds since 1970.
@@ -31,6 +31,65 @@ pub struct Partner {
     /// Whether its window is in the foreground.
     pub focused: bool,
     pub tabs: Vec<SharedTab>,
+    /// Its id on the relay (from where it was read; not sent).
+    pub device: String,
+    /// The browser whose tab it is live viewing, if any.
+    pub watching: Option<String>,
+    /// The browser it is watching a video together with, if any.
+    pub together: Option<String>,
+    /// Its last play, pause or seek while watching together.
+    pub media: Option<Media>,
+}
+
+/// A play, pause or seek on a video, or its state when asked.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Media {
+    pub paused: bool,
+    /// Where the video was, in seconds.
+    pub time: f64,
+    /// When, in milliseconds since 1970.
+    pub at: u64,
+}
+
+impl Media {
+    /// Where the video should be now.
+    pub fn position(&self, now_ms: u64) -> f64 {
+        if self.paused {
+            self.time
+        } else {
+            self.time + now_ms.saturating_sub(self.at) as f64 / 1000.0
+        }
+    }
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Sites where clicking the other person's tab watches the video together
+/// instead of showing a live picture of it.
+pub fn is_video(url: &str) -> bool {
+    let rest = url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("www.")
+        .trim_start_matches("m.");
+    rest.starts_with("youtube.com/watch")
+        || rest.starts_with("youtube.com/shorts/")
+        || rest.starts_with("youtu.be/")
+        || rest.starts_with("music.youtube.com/watch")
+        || [".mp4", ".webm", ".ogv"].iter().any(|ext| {
+            rest.split(['?', '#'])
+                .next()
+                .is_some_and(|p| p.ends_with(ext))
+        })
+        || (rest.starts_with("vimeo.com/")
+            && rest[10..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit()))
 }
 
 impl Partner {
@@ -69,6 +128,20 @@ pub fn serialize(me: &Partner) -> String {
         me.paused,
         me.focused
     );
+    if let Some(device) = &me.watching {
+        out.push_str(&format!("watching\t{}\n", clean(device)));
+    }
+    if let Some(device) = &me.together {
+        out.push_str(&format!("together\t{}\n", clean(device)));
+    }
+    if let Some(m) = &me.media {
+        out.push_str(&format!(
+            "media\t{}\t{:.2}\t{}\n",
+            u8::from(m.paused),
+            m.time,
+            m.at
+        ));
+    }
     if !me.paused {
         for tab in &me.tabs {
             out.push_str(&format!(
@@ -94,6 +167,10 @@ pub fn parse(text: &str) -> Option<Partner> {
         paused: false,
         focused: false,
         tabs: Vec::new(),
+        device: String::new(),
+        watching: None,
+        together: None,
+        media: None,
     };
     for line in lines {
         let mut fields = line.split('\t');
@@ -102,6 +179,19 @@ pub fn parse(text: &str) -> Option<Partner> {
             Some("updated") => partner.updated = fields.next()?.parse().ok()?,
             Some("paused") => partner.paused = fields.next() == Some("true"),
             Some("focused") => partner.focused = fields.next() == Some("true"),
+            Some("watching") => partner.watching = fields.next().map(str::to_string),
+            Some("together") => partner.together = fields.next().map(str::to_string),
+            Some("media") => {
+                let paused = fields.next() == Some("1");
+                let time = fields.next().and_then(|t| t.parse::<f64>().ok());
+                let at = fields.next().and_then(|t| t.parse::<u64>().ok());
+                if let (Some(time), Some(at)) = (time, at)
+                    && time.is_finite()
+                    && time >= 0.0
+                {
+                    partner.media = Some(Media { paused, time, at });
+                }
+            }
             Some("tab") => {
                 let active = fields.next() == Some("1");
                 let audio = fields.next() == Some("1");
@@ -186,6 +276,14 @@ pub fn pairing(code: &str) -> Option<Pairing> {
 }
 
 fn seal(key: &[u8; 32], text: &str) -> String {
+    seal_bytes(key, text.as_bytes())
+}
+
+fn open(key: &[u8; 32], sealed: &str) -> Option<String> {
+    String::from_utf8(open_bytes(key, sealed)?).ok()
+}
+
+fn seal_bytes(key: &[u8; 32], data: &[u8]) -> String {
     use base64::Engine;
     use chacha20poly1305::aead::{Aead, KeyInit};
     use chacha20poly1305::{ChaCha20Poly1305, Nonce};
@@ -194,13 +292,13 @@ fn seal(key: &[u8; 32], text: &str) -> String {
     let mut out = nonce.to_vec();
     out.extend(
         cipher
-            .encrypt(Nonce::from_slice(&nonce), text.as_bytes())
+            .encrypt(Nonce::from_slice(&nonce), data)
             .expect("encryption cannot fail"),
     );
     base64::engine::general_purpose::STANDARD.encode(out)
 }
 
-fn open(key: &[u8; 32], sealed: &str) -> Option<String> {
+fn open_bytes(key: &[u8; 32], sealed: &str) -> Option<Vec<u8>> {
     use base64::Engine;
     use chacha20poly1305::aead::{Aead, KeyInit};
     use chacha20poly1305::{ChaCha20Poly1305, Nonce};
@@ -211,10 +309,9 @@ fn open(key: &[u8; 32], sealed: &str) -> Option<String> {
         return None;
     }
     let (nonce, data) = bytes.split_at(12);
-    let plain = ChaCha20Poly1305::new(key.into())
+    ChaCha20Poly1305::new(key.into())
         .decrypt(Nonce::from_slice(nonce), data)
-        .ok()?;
-    String::from_utf8(plain).ok()
+        .ok()
 }
 
 /// The relay's address without a trailing slash, if it looks like one.
@@ -309,10 +406,86 @@ pub fn exchange(
     let mut others: Vec<Partner> = string_pairs(&json)
         .into_iter()
         .filter(|(id, _)| id != device)
-        .filter_map(|(_, sealed)| parse(&open(&pairing.key, &sealed)?))
+        .filter_map(|(id, sealed)| {
+            let mut partner = parse(&open(&pairing.key, &sealed)?)?;
+            partner.device = id;
+            Some(partner)
+        })
         .collect();
     others.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(others)
+}
+
+/// One picture for live view: the tab's title and address, and a JPEG
+/// (empty while the tab is kept private).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub title: String,
+    pub url: String,
+    pub jpeg: Vec<u8>,
+}
+
+/// Shrinks a PNG page picture to a small JPEG for live view.
+pub fn shrink(png: &[u8]) -> Option<Vec<u8>> {
+    let image = image::load_from_memory(png).ok()?;
+    let image = if image.width() > 1100 {
+        let height = image.height() * 1100 / image.width();
+        image.resize_exact(1100, height.max(1), image::imageops::FilterType::Triangle)
+    } else {
+        image
+    };
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 62)
+        .encode_image(&image.to_rgb8())
+        .ok()?;
+    Some(jpeg)
+}
+
+fn frame_url(relay: &str, pairing: &Pairing, device: &str) -> String {
+    // A separate room for pictures, so reading tabs stays small.
+    format!("{relay}/rbz/{}v/{device}.json", pairing.room)
+}
+
+/// Sends a live view picture. Blocking.
+pub fn send_frame(
+    relay: &str,
+    pairing: &Pairing,
+    device: &str,
+    frame: &Frame,
+) -> Result<(), String> {
+    let mut data = format!("{}\n{}\n", clean(&frame.title), clean(&frame.url)).into_bytes();
+    data.extend_from_slice(&frame.jpeg);
+    let body = format!("\"{}\"", seal_bytes(&pairing.key, &data));
+    curl(
+        &[
+            "-X",
+            "PUT",
+            "-H",
+            "Content-Type: application/json",
+            "--data-binary",
+            "@-",
+            &frame_url(relay, pairing, device),
+        ],
+        Some(&body),
+    )
+    .map(|_| ())
+}
+
+/// Fetches the other browser's latest live view picture. Blocking.
+pub fn fetch_frame(relay: &str, pairing: &Pairing, device: &str) -> Result<Option<Frame>, String> {
+    let json = curl(&[&frame_url(relay, pairing, device)], None)?;
+    let sealed = json.trim().trim_matches('"');
+    if sealed.is_empty() || sealed == "null" {
+        return Ok(None);
+    }
+    let Some(data) = open_bytes(&pairing.key, sealed) else {
+        return Ok(None);
+    };
+    let mut parts = data.splitn(3, |b| *b == b'\n');
+    let title = String::from_utf8_lossy(parts.next().unwrap_or_default()).into_owned();
+    let url = String::from_utf8_lossy(parts.next().unwrap_or_default()).into_owned();
+    let jpeg = parts.next().unwrap_or_default().to_vec();
+    Ok(Some(Frame { title, url, jpeg }))
 }
 
 /// A name for this browser: the user's account name.
@@ -346,7 +519,46 @@ mod tests {
                     audio: false,
                 },
             ],
+            device: String::new(),
+            watching: Some("ab12".into()),
+            together: Some("cd34".into()),
+            media: Some(Media {
+                paused: true,
+                time: 61.5,
+                at: 1_700_000_000_000,
+            }),
         }
+    }
+
+    #[test]
+    fn spots_videos() {
+        assert!(is_video("https://www.youtube.com/watch?v=abc"));
+        assert!(is_video("https://youtu.be/abc"));
+        assert!(is_video("https://vimeo.com/12345"));
+        assert!(!is_video("https://www.youtube.com/"));
+        assert!(!is_video("https://vimeo.com/about"));
+    }
+
+    #[test]
+    fn media_positions() {
+        let playing = Media {
+            paused: false,
+            time: 10.0,
+            at: 1_000,
+        };
+        assert_eq!(playing.position(3_500), 12.5);
+        let paused = Media {
+            paused: true,
+            ..playing
+        };
+        assert_eq!(paused.position(3_500), 10.0);
+    }
+
+    #[test]
+    fn frames_seal_with_bytes() {
+        let key = pairing(&new_code()).unwrap().key;
+        let data = [0u8, 255, 10, 13, 1];
+        assert_eq!(open_bytes(&key, &seal_bytes(&key, &data)).unwrap(), data);
     }
 
     #[test]
