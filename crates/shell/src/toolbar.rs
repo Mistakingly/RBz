@@ -13,6 +13,9 @@ pub const BACKGROUND: (u8, u8, u8) = (28, 28, 33);
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct State {
     pub loading: bool,
+    /// Whether to show the menu and navigation buttons, which are in the
+    /// sidebar while it is shown.
+    pub nav: bool,
     pub menu_open: bool,
     pub list_open: bool,
     /// (url, label, site) of each bookmark.
@@ -35,8 +38,9 @@ impl State {
             })
             .collect();
         format!(
-            "window.rbzUpdate&&window.rbzUpdate({{loading:{},menu:{},list:{},marks:[{}]}})",
+            "window.rbzUpdate&&window.rbzUpdate({{loading:{},nav:{},menu:{},list:{},marks:[{}]}})",
             self.loading,
+            self.nav,
             self.menu_open,
             self.list_open,
             marks.join(",")
@@ -71,6 +75,8 @@ const TEMPLATE: &str = r#"<!doctype html>
 html, body { margin: 0; height: 100%; overflow: hidden; background: #1c1c21;
   color: #e0e0eb; font: 12px "Segoe UI", system-ui, sans-serif;
   user-select: none; -webkit-user-select: none; cursor: default; }
+#nav { display: flex; align-items: center; gap: 2px; flex: none; }
+#nav[hidden] { display: none; }
 #bar { position: fixed; left: 0; right: 0; bottom: 0; height: 40px;
   display: flex; align-items: center; padding-left: 6px; gap: 2px; }
 button { border: 0; background: transparent; color: inherit; font: inherit;
@@ -93,6 +99,7 @@ button.on, button:active { background: #3b3b45; }
 .w svg { width: 15px; height: 15px; }
 #close:hover { background: #c42b1c; color: #fff; }
 </style></head><body><div id="bar">
+<div id="nav" hidden>
 <button class="i" id="menu" data-cmd="menu" title="Menu">{DOTS}</button>
 <button class="i" data-cmd="sidebar" title="Toggle sidebar">{SIDEBAR}</button>
 <div class="gap"></div>
@@ -100,6 +107,7 @@ button.on, button:active { background: #3b3b45; }
 <button class="i" data-cmd="forward" title="Forward">{FORWARD}</button>
 <button class="i" id="reload" data-cmd="reload" title="Reload"><span id="r">{RELOAD}</span><span id="s" hidden>{STOP}</span></button>
 <div class="gap"></div>
+</div>
 <div id="marks"></div>
 <div id="drag"></div>
 <button id="list" data-cmd="bookmarks">{FOLDER}<span>Bookmarks</span></button>
@@ -138,6 +146,7 @@ function fit() {
   }
 }
 window.rbzUpdate = s => {
+  $('nav').hidden = !s.nav;
   $('menu').classList.toggle('on', s.menu);
   $('list').classList.toggle('on', s.list);
   $('r').hidden = s.loading; $('s').hidden = !s.loading;

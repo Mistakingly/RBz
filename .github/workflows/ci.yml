@@ -154,6 +154,9 @@ jobs:
           $pt = ToScreen 300 2; [Win]::SetCursorPos($pt.X, $pt.Y) | Out-Null; Start-Sleep -Milliseconds 60; Shot "slide"
           $pt = ToScreen 300 300; [Win]::SetCursorPos($pt.X, $pt.Y) | Out-Null; Start-Sleep 2
           Glide 300 20; Shot "toolbar"
+          # The ⋯ menu at the top of the sidebar.
+          ClickClient 20 20; Start-Sleep 1; Shot "menu"
+          ClickClient 20 20; Start-Sleep 1
           $null = [Win]::GetWindowRect($p.MainWindowHandle, [ref]$r); "rect before: $($r.Left),$($r.Top) $($r.Right),$($r.Bottom) zoomed=$([Win]::IsZoomed($p.MainWindowHandle))"
           ClickTop 69; Start-Sleep 2
           $null = [Win]::GetWindowRect($p.MainWindowHandle, [ref]$r); "after maximize click: $($r.Left),$($r.Top) $($r.Right),$($r.Bottom) zoomed=$([Win]::IsZoomed($p.MainWindowHandle))"
@@ -174,7 +177,7 @@ jobs:
           Start-Sleep 2
           Get-Content smoke/status.txt, smoke/stderr.txt, smoke/stdout.txt
           # Print small copies of the screenshots so they can be read from the job log.
-          foreach ($name in @("zoom-find", "slide", "toolbar")) {
+          foreach ($name in @("zoom-find", "slide", "toolbar", "menu")) {
             $img = [System.Drawing.Image]::FromFile("$PWD/smoke/$name.png")
             $small = New-Object System.Drawing.Bitmap $img, 800, ([int](800 * $img.Height / $img.Width))
             $ms = New-Object System.IO.MemoryStream

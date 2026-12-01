@@ -416,10 +416,16 @@ impl Browser {
     /// Puts the toolbar where its slide has got to.
     fn place_toolbar(&self) {
         let pos = self.toolbar_pos;
+        // Over the page only; the sidebar has its own buttons.
+        let left = if self.hide_sidebar {
+            0.0
+        } else {
+            SIDEBAR_WIDTH
+        };
         let bounds = Bounds {
-            x: 0.0,
+            x: f64::from(left),
             y: f64::from(TOOLBAR_HEIGHT * (pos - 1.0)),
-            width: f64::from(self.size.width),
+            width: f64::from((self.size.width - left).max(1.0)),
             height: f64::from(TOOLBAR_HEIGHT),
         };
         with_toolbar(|t| {
@@ -482,6 +488,7 @@ impl Browser {
         };
         let state = toolbar::State {
             loading: self.active_tab().is_some_and(|t| t.loading),
+            nav: self.hide_sidebar,
             menu_open: self.overlay == Some(Overlay::AppMenu),
             list_open: self.overlay == Some(Overlay::Bookmarks),
             bookmarks: self
@@ -587,6 +594,7 @@ impl Browser {
     fn relayout(&self) {
         let bounds = self.page_bounds();
         with_engine(self.active, |e| e.set_bounds(bounds));
+        self.place_toolbar();
     }
 
     /// Whether something is drawn where the page is, so the page has to be
@@ -1634,7 +1642,37 @@ impl Browser {
             ),
         ]
         .spacing(2);
-        let mut sidebar = column![top, list]
+        // Menu, sidebar toggle and navigation sit at the top of the
+        // sidebar, Zen style; the empty space beside them moves the window.
+        let loading = self.active_tab().is_some_and(|t| t.loading);
+        let nav = row![
+            toggle_svg_button(
+                icons::dots(),
+                Message::OpenOverlay(Overlay::AppMenu),
+                self.overlay == Some(Overlay::AppMenu)
+            ),
+            toggle_svg_button(icons::sidebar(), Message::ToggleSidebar, false),
+            mouse_area(container(text("")).width(Length::Fill).height(32))
+                .on_press(Message::WindowDrag)
+                .on_double_click(Message::WindowMaximize),
+            toggle_svg_button(icons::back(), Message::Back, false),
+            toggle_svg_button(icons::forward(), Message::Forward, false),
+            toggle_svg_button(
+                if loading {
+                    icons::close()
+                } else {
+                    icons::reload()
+                },
+                Message::Reload,
+                false
+            ),
+        ]
+        .spacing(2)
+        .align_y(iced::Alignment::Center);
+        let nav = container(nav)
+            .height(TOOLBAR_HEIGHT - 4.0)
+            .center_y(TOOLBAR_HEIGHT - 4.0);
+        let mut sidebar = column![nav, top, list]
             .spacing(8)
             .padding(iced::Padding {
                 top: 4.0,
@@ -1649,8 +1687,8 @@ impl Browser {
         sidebar = sidebar.push(bottom);
 
         // The webview is a native surface placed over the empty area on the right.
-        let page: Element<'_, Message> = match (&self.command, &self.snapshot) {
-            (Some(_), Some(snapshot)) => container(
+        let page: Element<'_, Message> = match (self.page_covered(), &self.snapshot) {
+            (true, Some(snapshot)) => container(
                 iced::widget::image(snapshot.clone())
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -1706,19 +1744,11 @@ impl Browser {
         );
         let mut body = row![west];
         if !self.hide_sidebar {
-            // The sidebar always starts below the toolbar, so the toolbar
-            // only slides over the page, like Zen.
-            let below_toolbar = if self.settings.compact_toolbar {
-                TOOLBAR_HEIGHT - PAGE_MARGIN
-            } else {
-                0.0
-            };
-            body = body.push(container(sidebar).padding(iced::Padding::ZERO.top(below_toolbar)));
+            body = body.push(sidebar);
         }
-        let body = body.push(page).height(Length::Fill);
-        // The toolbar is a webview of its own drawn over this space. In
-        // compact mode only a thin strip shows here, which drops the toolbar
-        // down over the page when the mouse reaches it.
+        // The toolbar is a webview of its own drawn over the top of the page
+        // column. In compact mode only a thin strip shows here, which drops
+        // the toolbar down over the page when the mouse reaches it.
         let top: Element<'_, Message> = if self.settings.compact_toolbar {
             mouse_area(container(text("")).width(Length::Fill).height(PAGE_MARGIN))
                 .on_enter(Message::ToolbarHover(true))
@@ -1733,7 +1763,8 @@ impl Browser {
             .on_press(Message::WindowDrag)
             .into()
         };
-        let base = container(column![top, body])
+        let body = body.push(column![top, page]).height(Length::Fill);
+        let base = container(body)
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_| container::background(SIDEBAR_BG));

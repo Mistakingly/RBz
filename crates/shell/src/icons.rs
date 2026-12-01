@@ -55,3 +55,27 @@ pub fn star(filled: bool) -> svg::Handle {
 }
 
 pub const FOLDER: &str = r#"<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>"#;
+
+pub fn back() -> svg::Handle {
+    icon(BACK)
+}
+
+pub fn forward() -> svg::Handle {
+    icon(FORWARD)
+}
+
+pub fn reload() -> svg::Handle {
+    icon(RELOAD)
+}
+
+pub fn close() -> svg::Handle {
+    icon(CLOSE)
+}
+
+pub fn dots() -> svg::Handle {
+    icon(DOTS)
+}
+
+pub fn sidebar() -> svg::Handle {
+    icon(SIDEBAR)
+}
