@@ -125,6 +125,8 @@ jobs:
           }
           Visit "http://127.0.0.1:8765/" "local"
           Visit "https://leagueoflegends.fandom.com/wiki/Jinx" "fandom"
+          Visit "https://op.gg/lol/summoners/na/Rem-Shuu" "opgg"
+          Visit "https://www.op.gg/" "opgghome"
           Stop-Process $server -Force
 
   windows-smoke:
