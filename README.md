@@ -15,6 +15,37 @@ RBz is a Rust browser shell around an embedded engine. Right now it uses the ope
 
 Each CI run builds a ready-to-run `rbz.exe`. Open the repository's **Actions** tab, pick the latest run, and download **rbz-windows-x64** from the Artifacts section. Unzip it and double-click `rbz.exe`. Windows SmartScreen may warn because the exe is unsigned: choose **More info**, then **Run anyway**.
 
+## Tab sharing
+
+Two RBz browsers can see each other's open tabs: which tab the other person is looking at, whether it's playing sound, and whether their browser is open. Their tabs appear under yours in the sidebar; click one to open it. Sharing is off until you set it up, the "Sharing tabs" button at the bottom of the sidebar pauses it, and right-clicking a tab lets you keep it private.
+
+The browsers meet on a free Firebase Realtime Database. Everything is encrypted with your pairing code before it is sent, so the database only holds unreadable data. One-time setup:
+
+1. Open https://console.firebase.google.com, choose **Create a project**, name it (for example `rbz`) and turn off Google Analytics.
+2. In the project, open **Build → Realtime Database → Create database**, pick a location near you and start in **locked mode**.
+3. On the database's **Rules** tab, replace the rules with the block below and press **Publish**.
+4. Copy the database address shown at the top of the **Data** tab (like `https://rbz-1234-default-rtdb.europe-west1.firebasedatabase.app`).
+5. In RBz, open Settings (gear) → **Tab sharing**: enter your name, paste the address as the relay, press **New** and then **Copy**, and send the code to your partner privately.
+6. On your partner's RBz, enter their name, the same relay address and the same pairing code.
+
+```json
+{
+  "rules": {
+    "rbz": {
+      "$room": {
+        ".read": true,
+        "$device": {
+          ".write": true,
+          ".validate": "newData.isString() && newData.val().length < 200000"
+        }
+      }
+    }
+  }
+}
+```
+
+The room's address is derived from the pairing code, so only someone with the code can find it, and only someone with the code can read what's in it.
+
 ## Build and run
 
 You need Rust 1.92 or newer.

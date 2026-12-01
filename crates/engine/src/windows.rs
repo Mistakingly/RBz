@@ -113,15 +113,11 @@ pub fn set_background(view: &WebView, background: bool) {
     if !background {
         return; // a suspended webview resumes by itself once visible
     }
+    if playing_audio(view) {
+        return;
+    }
     let webview = view.webview();
     unsafe {
-        let mut playing = windows::core::BOOL::default();
-        if let Ok(webview8) = webview.cast::<ICoreWebView2_8>()
-            && webview8.IsDocumentPlayingAudio(&mut playing).is_ok()
-            && playing.as_bool()
-        {
-            return;
-        }
         if let Ok(webview3) = webview.cast::<ICoreWebView2_3>() {
             let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
             let _ = webview3.TrySuspend(&handler);
@@ -194,5 +190,16 @@ pub fn bring_to_front(view: &WebView) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
+    }
+}
+
+/// Whether the page in `view` is playing sound.
+pub fn playing_audio(view: &WebView) -> bool {
+    let webview = view.webview();
+    unsafe {
+        let mut playing = windows::core::BOOL::default();
+        webview
+            .cast::<ICoreWebView2_8>()
+            .is_ok_and(|w| w.IsDocumentPlayingAudio(&mut playing).is_ok() && playing.as_bool())
     }
 }

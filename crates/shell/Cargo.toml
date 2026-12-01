@@ -10,6 +10,10 @@ rbz-engine = { path = "../engine" }
 # draw on the CPU, which also saves the memory of a GPU context.
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "image", "svg", "tokio", "crisp", "web-colors", "thread-pool", "x11", "wayland", "linux-theme-detection"] }
 raw-window-handle = "0.6"
+chacha20poly1305 = "0.10"
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.2"
 
 [build-dependencies]
 winresource = "0.1"

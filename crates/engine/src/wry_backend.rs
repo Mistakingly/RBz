@@ -273,6 +273,14 @@ impl WryEngine {
         let _ = self.view.evaluate_script(script);
     }
 
+    /// Whether the page is playing sound (only known on Windows).
+    pub fn playing_audio(&self) -> bool {
+        #[cfg(windows)]
+        return crate::windows::playing_audio(&self.view);
+        #[cfg(not(windows))]
+        false
+    }
+
     /// Puts this webview above its sibling webviews.
     pub fn bring_to_front(&self) {
         #[cfg(windows)]

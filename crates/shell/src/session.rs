@@ -1,6 +1,7 @@
 //! The open tabs, saved after every change so they come back on the next
 //! launch. One line per tab: `flags<TAB>url<TAB>title`, where flags holds
-//! `p` for a pinned tab and `a` for the tab that was active.
+//! `p` for a pinned tab, `a` for the tab that was active and `s` for a
+//! tab kept private from tab sharing.
 
 use std::path::PathBuf;
 
@@ -10,6 +11,7 @@ pub struct SavedTab {
     pub title: String,
     pub pinned: bool,
     pub active: bool,
+    pub private: bool,
 }
 
 fn file() -> Option<PathBuf> {
@@ -44,9 +46,10 @@ fn serialize(tabs: &[SavedTab]) -> String {
     tabs.iter()
         .map(|t| {
             let flags = format!(
-                "{}{}",
+                "{}{}{}",
                 if t.pinned { "p" } else { "" },
-                if t.active { "a" } else { "" }
+                if t.active { "a" } else { "" },
+                if t.private { "s" } else { "" }
             );
             format!("{flags}\t{}\t{}\n", clean(&t.url), clean(&t.title))
         })
@@ -65,6 +68,7 @@ fn parse(text: &str) -> Vec<SavedTab> {
                 title: title.to_string(),
                 pinned: flags.contains('p'),
                 active: flags.contains('a'),
+                private: flags.contains('s'),
             })
         })
         .collect()
@@ -82,12 +86,14 @@ mod tests {
                 title: "YouTube".into(),
                 pinned: true,
                 active: false,
+                private: false,
             },
             SavedTab {
                 url: "https://example.com/".into(),
                 title: String::new(),
                 pinned: false,
                 active: true,
+                private: true,
             },
         ];
         assert_eq!(parse(&serialize(&tabs)), tabs);

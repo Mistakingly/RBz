@@ -12,6 +12,7 @@ mod favicon;
 mod history;
 mod icons;
 mod omnibox;
+mod partner;
 mod session;
 mod settings;
 mod toolbar;
@@ -172,6 +173,8 @@ struct Tab {
     pinned: bool,
     /// When the tab was last selected, for unloading the oldest ones.
     last_active: u64,
+    /// Kept out of tab sharing.
+    private: bool,
 }
 
 impl Tab {
@@ -239,6 +242,14 @@ struct Browser {
     /// What the toolbar was last told to show; None until it has loaded.
     toolbar_state: Option<toolbar::State>,
     hide_sidebar: bool,
+    /// Tab sharing: what the other browser has open, the last problem
+    /// reaching the relay, whether an exchange is running, and what was last
+    /// sent and when (it is sent again when it changes, or to say we're on).
+    partners: Vec<partner::Partner>,
+    share_error: Option<String>,
+    share_busy: bool,
+    share_sent: Option<(String, Instant)>,
+    window_focused: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,6 +347,17 @@ enum Message {
     CloseFind,
     Engine(TabId, EngineEvent),
     PumpPlatform,
+    ShareTick,
+    ShareResult(Result<Vec<partner::Partner>, String>),
+    SetShareRelay(String),
+    SetShareCode(String),
+    SetShareName(String),
+    NewShareCode,
+    CopyShareCode,
+    ToggleSharePause,
+    TogglePrivate(TabId),
+    OpenPartnerTab(String),
+    WindowFocus(bool),
 }
 
 impl Browser {
@@ -357,6 +379,7 @@ impl Browser {
             if let Some(tab) = browser.tab_mut(id) {
                 tab.title = saved.title;
                 tab.pinned = saved.pinned;
+                tab.private = saved.private;
             }
             if saved.active {
                 active = Some(id);
@@ -642,6 +665,7 @@ impl Browser {
             loading: false,
             pinned: false,
             last_active: 0,
+            private: false,
         });
         id
     }
@@ -759,6 +783,76 @@ impl Browser {
         }
     }
 
+    /// Tab sharing is set up: a relay and a valid pairing code.
+    fn sharing(&self) -> Option<(String, partner::Pairing)> {
+        Some((
+            partner::relay_base(&self.settings.share_relay)?,
+            partner::pairing(&self.settings.share_code)?,
+        ))
+    }
+
+    fn share_changed(&mut self) {
+        self.partners.clear();
+        self.share_error = None;
+        self.share_sent = None;
+        if self.settings.share_device.is_empty() {
+            self.settings.share_device = partner::new_device_id();
+        }
+        self.save_settings();
+    }
+
+    /// Sends our tabs if they changed (or every 15 s, so the other side
+    /// knows we're open) and fetches the other browser's.
+    fn share(&mut self) -> Task<Message> {
+        let Some((relay, pairing)) = self.sharing() else {
+            return Task::none();
+        };
+        if self.share_busy {
+            return Task::none();
+        }
+        let tabs = self
+            .tabs
+            .iter()
+            .filter(|t| !t.private && !t.url.is_empty() && t.url != "about:blank")
+            .map(|t| {
+                let mut audio = false;
+                with_engine(t.id, |e| audio = e.playing_audio());
+                partner::SharedTab {
+                    title: t.label().to_string(),
+                    url: t.url.clone(),
+                    active: t.id == self.active,
+                    audio,
+                }
+            })
+            .collect();
+        let mut me = partner::Partner {
+            name: self.settings.share_name.clone(),
+            updated: 0,
+            paused: self.settings.share_paused,
+            focused: self.window_focused,
+            tabs,
+        };
+        let content = partner::serialize(&me);
+        let send = match &self.share_sent {
+            Some((sent, at)) => *sent != content || at.elapsed() >= Duration::from_secs(15),
+            None => true,
+        };
+        if send {
+            self.share_sent = Some((content, Instant::now()));
+        }
+        me.updated = partner::now();
+        let device = self.settings.share_device.clone();
+        self.share_busy = true;
+        let (tx, rx) = iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let me = send.then_some(&me);
+            let _ = tx.send(partner::exchange(&relay, &pairing, &device, me));
+        });
+        Task::perform(rx, |result| {
+            Message::ShareResult(result.unwrap_or_else(|_| Err("stopped".into())))
+        })
+    }
+
     fn save_session(&self) {
         let tabs: Vec<session::SavedTab> = self
             .tabs
@@ -769,6 +863,7 @@ impl Browser {
                 title: t.title.clone(),
                 pinned: t.pinned,
                 active: t.id == self.active,
+                private: t.private,
             })
             .collect();
         session::save(&tabs);
@@ -879,8 +974,18 @@ impl Browser {
     /// Starts fetching icons for sites that tabs show and that have none yet.
     fn request_favicons(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
-        for tab in &self.tabs {
-            let site = site(&tab.url);
+        let urls: Vec<String> = self
+            .tabs
+            .iter()
+            .map(|t| t.url.clone())
+            .chain(
+                self.partners
+                    .iter()
+                    .flat_map(|p| p.tabs.iter().map(|t| t.url.clone())),
+            )
+            .collect();
+        for url in &urls {
+            let site = site(url);
             if site.is_empty() || !self.favicon_requested.insert(site.to_string()) {
                 continue;
             }
@@ -1190,6 +1295,56 @@ impl Browser {
                     with_engine(tab.id, |e| e.set_zoom(1.0));
                 }
             }
+            Message::ShareTick => return self.share(),
+            Message::ShareResult(result) => {
+                self.share_busy = false;
+                match result {
+                    Ok(partners) => {
+                        self.partners = partners;
+                        self.share_error = None;
+                    }
+                    Err(err) => {
+                        // Send everything again once the relay is back.
+                        self.share_sent = None;
+                        self.share_error = Some(err);
+                    }
+                }
+            }
+            Message::SetShareRelay(url) => {
+                self.settings.share_relay = url;
+                self.share_changed();
+            }
+            Message::SetShareCode(code) => {
+                self.settings.share_code = code.trim().to_string();
+                self.share_changed();
+            }
+            Message::SetShareName(name) => {
+                self.settings.share_name = name.replace(['\t', '\n', '\r'], "");
+                self.share_sent = None;
+                self.save_settings();
+            }
+            Message::NewShareCode => {
+                self.settings.share_code = partner::new_code();
+                self.share_changed();
+            }
+            Message::CopyShareCode => {
+                return iced::clipboard::write(self.settings.share_code.clone());
+            }
+            Message::ToggleSharePause => {
+                self.settings.share_paused = !self.settings.share_paused;
+                self.share_sent = None;
+                self.save_settings();
+                return self.share();
+            }
+            Message::TogglePrivate(id) => {
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.private = !tab.private;
+                }
+                self.menu = None;
+                self.save_session();
+            }
+            Message::OpenPartnerTab(url) => return self.open_tab(url),
+            Message::WindowFocus(focused) => self.window_focused = focused,
             Message::CopyLink => {
                 let url = self.active_tab().map(|t| t.url.clone()).unwrap_or_default();
                 self.copied = true;
@@ -1586,6 +1741,9 @@ impl Browser {
                 tabs = tabs.push(self.tab_menu(tab));
             }
         }
+        if self.sharing().is_some() {
+            tabs = tabs.push(self.partner_view());
+        }
 
         let list: Element<'_, Message> = if self.show_settings {
             self.settings_view()
@@ -1633,7 +1791,7 @@ impl Browser {
         {
             top = top.push(suggestion_list(editing, false, 12));
         }
-        let bottom = row![
+        let mut bottom = row![
             toggle_svg_button(icons::history(), Message::ToggleHistory, self.show_history),
             toggle_svg_button(
                 icons::settings(),
@@ -1641,7 +1799,25 @@ impl Browser {
                 self.show_settings
             ),
         ]
-        .spacing(2);
+        .spacing(2)
+        .align_y(iced::Alignment::Center);
+        if self.sharing().is_some() {
+            // Always visible while sharing is set up; click to pause.
+            let paused = self.settings.share_paused;
+            let (label, color) = if paused {
+                ("\u{25CB} Sharing paused", DIM_TEXT)
+            } else if self.share_error.is_some() {
+                ("\u{25CF} Sharing (offline)", WARN)
+            } else {
+                ("\u{25CF} Sharing tabs", ONLINE)
+            };
+            bottom = bottom.push(iced::widget::space::horizontal()).push(
+                button(text(label).size(11).color(color))
+                    .padding([4, 8])
+                    .on_press(Message::ToggleSharePause)
+                    .style(|_, status| flat_style(status)),
+            );
+        }
         // Menu, sidebar toggle and navigation sit at the top of the
         // sidebar, Zen style; the empty space beside them moves the window.
         let loading = self.active_tab().is_some_and(|t| t.loading);
@@ -2117,6 +2293,8 @@ impl Browser {
                 self.settings.compact_toolbar,
                 Message::SetCompactToolbar
             ),
+            heading("Tab sharing"),
+            self.share_settings(),
             heading("Data"),
             action("Reset zoom on all sites", Message::ResetAllZoom),
             action("Clear history", Message::ClearHistory),
@@ -2199,6 +2377,173 @@ impl Browser {
 
     /// The right-click menu, shown inline under its tab so it never ends up
     /// behind the page (the webview is drawn above the chrome).
+    /// The other browser's tabs, below ours.
+    fn partner_view(&self) -> Element<'_, Message> {
+        let now = partner::now();
+        let mut list = column![].spacing(1);
+        if self.partners.is_empty() {
+            let note = if self.share_error.is_some() {
+                "Can't reach the relay right now."
+            } else {
+                "Waiting for the other browser. Give it the same pairing code in Settings."
+            };
+            list = list.push(container(text(note).size(11).color(DIM_TEXT)).padding([4, 10]));
+        }
+        for other in &self.partners {
+            let online = other.online(now);
+            let status = if !online {
+                format!("last seen {}", other.seen(now))
+            } else if other.paused {
+                "paused sharing".to_string()
+            } else if other.focused {
+                "browsing now".to_string()
+            } else {
+                "away".to_string()
+            };
+            list = list.push(
+                container(
+                    row![
+                        text("\u{25CF}")
+                            .size(10)
+                            .color(if online { ONLINE } else { DIM_TEXT }),
+                        text(format!("{}'s tabs", other.name)).size(12),
+                        text(status).size(11).color(DIM_TEXT),
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+                )
+                .padding([6, 10]),
+            );
+            for tab in &other.tabs {
+                let title = if tab.title.is_empty() {
+                    site(&tab.url).to_string()
+                } else {
+                    tab.title.clone()
+                };
+                let mut line = row![
+                    self.favicon(&tab.url, 16.0, online),
+                    container(
+                        text(title)
+                            .size(13)
+                            .wrapping(Wrapping::None)
+                            .color(if online { TEXT } else { DIM_TEXT })
+                    )
+                    .clip(true)
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(iced::Alignment::Center);
+                if tab.audio {
+                    line = line.push(text("\u{266A}").size(12).color(DIM_TEXT));
+                }
+                if tab.active && online {
+                    line = line.push(text("viewing").size(10).color(ONLINE));
+                }
+                list = list.push(
+                    button(line)
+                        .width(Length::Fill)
+                        .padding([5, 10])
+                        .on_press(Message::OpenPartnerTab(tab.url.clone()))
+                        .style(|_, status| tab_style(false, status)),
+                );
+            }
+        }
+        column![
+            container(
+                container(text(""))
+                    .height(1)
+                    .width(Length::Fill)
+                    .style(|_| container::background(FIELD_BG))
+            )
+            .padding([6, 4]),
+            list
+        ]
+        .into()
+    }
+
+    /// The tab sharing part of Settings.
+    fn share_settings(&self) -> Element<'_, Message> {
+        let field = |placeholder: &str, value: &str, message: fn(String) -> Message| {
+            text_input(placeholder, value)
+                .on_input(message)
+                .padding([6, 10])
+                .size(12)
+                .style(address_style)
+        };
+        let small = |label, message| {
+            button(text(label).size(11))
+                .padding([6, 8])
+                .on_press(message)
+                .style(|_, status| pin_style(false, status))
+        };
+        let mut content = column![
+            text(
+                "See each other's open tabs. Both browsers need the same relay and \
+                 pairing code; tabs are encrypted with the code before they leave \
+                 this computer."
+            )
+            .size(11)
+            .color(DIM_TEXT),
+            field(
+                "Your name",
+                &self.settings.share_name,
+                Message::SetShareName
+            ),
+            field(
+                "Relay (https://....firebasedatabase.app)",
+                &self.settings.share_relay,
+                Message::SetShareRelay
+            ),
+            row![
+                field(
+                    "Pairing code",
+                    &self.settings.share_code,
+                    Message::SetShareCode
+                ),
+                small("New", Message::NewShareCode),
+                small("Copy", Message::CopyShareCode),
+            ]
+            .spacing(4)
+            .align_y(iced::Alignment::Center),
+        ]
+        .spacing(6);
+        let relay_ok = partner::relay_base(&self.settings.share_relay).is_some();
+        let code_ok = partner::pairing(&self.settings.share_code).is_some();
+        let status = if !self.settings.share_relay.is_empty() && !relay_ok {
+            Some(("The relay must be an https:// address.".to_string(), WARN))
+        } else if !self.settings.share_code.is_empty() && !code_ok {
+            Some((
+                "That isn't a pairing code (it starts with rbz-).".to_string(),
+                WARN,
+            ))
+        } else if let Some(err) = &self.share_error {
+            Some((format!("Can't reach the relay: {err}"), WARN))
+        } else if self.sharing().is_some() {
+            let note = if self.settings.share_paused {
+                "Paused: your tabs are hidden."
+            } else {
+                "On. Right-click a tab to keep it private."
+            };
+            Some((note.to_string(), ONLINE))
+        } else {
+            None
+        };
+        if let Some((message, color)) = status {
+            content = content.push(text(message).size(11).color(color));
+        }
+        if self.sharing().is_some() {
+            content = content.push(
+                iced::widget::toggler(self.settings.share_paused)
+                    .label("Pause sharing")
+                    .text_size(13)
+                    .size(16)
+                    .spacing(8)
+                    .on_toggle(|_| Message::ToggleSharePause),
+            );
+        }
+        content.into()
+    }
+
     fn tab_menu<'a>(&self, tab: &'a Tab) -> Element<'a, Message> {
         let loaded = Self::is_loaded(tab.id);
         let item = |label: &'a str, message: Message| {
@@ -2220,6 +2565,16 @@ impl Browser {
             if tab.pinned { "Unpin tab" } else { "Pin tab" },
             Message::TogglePin(tab.id),
         ));
+        if self.sharing().is_some() {
+            items = items.push(item(
+                if tab.private {
+                    "Share this tab again"
+                } else {
+                    "Keep private (don't share)"
+                },
+                Message::TogglePrivate(tab.id),
+            ));
+        }
         if !tab.pinned {
             items = items.push(item("Close tab", Message::CloseTab(tab.id)));
         }
@@ -2249,8 +2604,21 @@ impl Browser {
         } else {
             Subscription::none()
         };
+        // Tab sharing checks in every 5 seconds while it is set up.
+        let share = if self.sharing().is_some() {
+            iced::time::every(Duration::from_secs(5)).map(|_| Message::ShareTick)
+        } else {
+            Subscription::none()
+        };
+        let focus = iced::event::listen_with(|event, _, _| match event {
+            Event::Window(window::Event::Focused) => Some(Message::WindowFocus(true)),
+            Event::Window(window::Event::Unfocused) => Some(Message::WindowFocus(false)),
+            _ => None,
+        });
         Subscription::batch([
             frames,
+            share,
+            focus,
             window::resize_events().map(|(id, size)| Message::Resized(id, size)),
             Subscription::run(engine_events),
             iced::event::listen_with(|event, status, _window| {
@@ -2419,6 +2787,8 @@ const SIDEBAR_BG: Color = Color::from_rgb(0.11, 0.11, 0.13);
 const FIELD_BG: Color = Color::from_rgb(0.18, 0.18, 0.21);
 const HOVER_BG: Color = Color::from_rgb(0.16, 0.16, 0.19);
 const ACTIVE_BG: Color = Color::from_rgb(0.23, 0.23, 0.27);
+const ONLINE: Color = Color::from_rgb(0.35, 0.8, 0.5);
+const WARN: Color = Color::from_rgb(0.9, 0.65, 0.3);
 const TEXT: Color = Color::from_rgb(0.88, 0.88, 0.92);
 const DIM_TEXT: Color = Color::from_rgb(0.55, 0.55, 0.6);
 const MENU_BG: Color = Color::from_rgb(0.15, 0.15, 0.18);
