@@ -163,6 +163,12 @@ fn profile_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+/// The WebView2 profile folder (the one with "Local State" in it), where its
+/// password database lives. WebView2 makes it inside the folder given to it.
+pub fn webview2_user_data() -> Option<PathBuf> {
+    profile_dir().map(|dir| dir.join("EBWebView"))
+}
+
 /// Engine backend built on the operating system's WebView, through wry:
 /// WebKitGTK on Linux, WKWebView on macOS and WebView2 on Windows.
 pub struct WryEngine {
@@ -227,8 +233,11 @@ impl WryEngine {
             .map_err(|e| e.to_string())?;
 
         #[cfg(windows)]
-        if let Err(err) = crate::windows::install_request_filter(&view) {
-            eprintln!("rbz: ad blocking unavailable: {err}");
+        {
+            if let Err(err) = crate::windows::install_request_filter(&view) {
+                eprintln!("rbz: ad blocking unavailable: {err}");
+            }
+            crate::windows::enable_password_saving(&view);
         }
 
         Ok(Self { view, events })
@@ -324,6 +333,19 @@ impl WryEngine {
         return crate::windows::playing_audio(&self.view);
         #[cfg(not(windows))]
         false
+    }
+
+    /// Adds `cookies` to the cookie jar shared by every tab, signing in to
+    /// the sites they belong to. Returns how many were added (always 0 off
+    /// Windows, where this isn't supported yet).
+    pub fn add_cookies(&self, cookies: &[crate::Cookie]) -> usize {
+        #[cfg(windows)]
+        return crate::windows::add_cookies(&self.view, cookies);
+        #[cfg(not(windows))]
+        {
+            let _ = cookies;
+            0
+        }
     }
 
     /// Starts reporting the main video's plays, pauses and seeks as
