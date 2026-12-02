@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   check:
@@ -39,6 +40,178 @@ jobs:
           name: rbz-windows-x64
           path: target/release/rbz.exe
 
+  windows-memory:
+    # Opens several tabs with the release build and prints how many WebView2
+    # processes run and how much memory they use, to keep RAM use in check.
+    needs: windows-exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rbz-windows-x64
+      - name: Count WebView2 processes
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms
+          $dir = Join-Path $env:APPDATA "RBz"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $tabs = @("https://www.google.com/", "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                    "https://github.com/rust-lang/rust", "https://www.reddit.com/r/rust/",
+                    "https://news.ycombinator.com/", "https://www.bbc.com/news")
+          $lines = @(); $first = $true
+          foreach ($u in $tabs) { $f = if ($first) { "a" } else { "" }; $first = $false; $lines += "$f`t$u`tTab" }
+          $lines -join "`n" | Out-File -Encoding utf8NoBOM (Join-Path $dir "session.tsv")
+          function Report($label) {
+            $procs = @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue)
+            $ws = ($procs | Measure-Object WorkingSet64 -Sum).Sum / 1MB
+            $priv = ($procs | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB
+            "$label : $($procs.Count) msedgewebview2 processes, working set $([math]::Round($ws)) MB, private $([math]::Round($priv)) MB"
+          }
+          $p = Start-Process ./rbz.exe -PassThru
+          Start-Sleep 15
+          Report "one tab loaded"
+          $shell = New-Object -ComObject WScript.Shell
+          for ($i = 2; $i -le $tabs.Count; $i++) {
+            $null = $shell.AppActivate($p.Id); Start-Sleep 1
+            [System.Windows.Forms.SendKeys]::SendWait("^$i"); Start-Sleep 8
+          }
+          Start-Sleep 10
+          Report "after opening $($tabs.Count) tabs"
+          Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending |
+            Format-Table Id, @{n="WS MB";e={[math]::Round($_.WorkingSet64 / 1MB)}} -AutoSize | Out-String
+          Stop-Process $p -Force
+      - name: Block ads on ad-heavy pages
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $filters = Join-Path $env:LOCALAPPDATA "RBz\filters"
+          New-Item -ItemType Directory -Force $filters | Out-Null
+          curl.exe -s -L -o (Join-Path $filters "easylist.txt") https://easylist.to/easylist/easylist.txt
+          curl.exe -s -L -o (Join-Path $filters "easyprivacy.txt") https://easylist.to/easylist/easyprivacy.txt
+          # A local page with the kinds of ad iframes and scripts dpm.lol has.
+          New-Item -ItemType Directory -Force adtest | Out-Null
+          @"
+          <!doctype html><title>Ad test</title><h1>Ad test</h1>
+          <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"></script>
+          <iframe src="https://googleads.g.doubleclick.net/pagead/ads?client=ca-pub-1"></iframe>
+          <iframe src="https://ads.pubmatic.com/AdServer/js/user_sync.html"></iframe>
+          <iframe src="https://eus.rubiconproject.com/usync.html"></iframe>
+          <iframe src="https://example.com/"></iframe>
+          "@ | Out-File -Encoding utf8NoBOM adtest/index.html
+          $server = Start-Process python -ArgumentList "-m", "http.server", "8765", "--directory", "adtest" -PassThru
+          function Visit($url, $name) {
+            "a`t$url`tTest" | Out-File -Encoding utf8NoBOM (Join-Path $env:APPDATA "RBz\session.tsv")
+            Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep 2
+            $env:RBZ_DEBUG = "1"
+            $p = Start-Process ./rbz.exe -PassThru -RedirectStandardError "$name-err.txt" -RedirectStandardOutput "$name-out.txt"
+            Start-Sleep 30
+            $procs = @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue)
+            "== $url : $($procs.Count) msedgewebview2 processes, working set $([math]::Round(($procs | Measure-Object WorkingSet64 -Sum).Sum / 1MB)) MB"
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            Stop-Process $p -Force; Start-Sleep 2
+            $blocked = @(Select-String -Path "$name-err.txt" -Pattern "rbz: blocked " | ForEach-Object { ([uri]($_.Line -replace "^.*blocked ", "")).Host })
+            "blocked $($blocked.Count) requests; by host:"
+            $blocked | Group-Object | Sort-Object Count -Descending | Select-Object -First 30 | ForEach-Object { "  $($_.Count) $($_.Name)" }
+            Select-String -Path "$name-err.txt" -Pattern "ad blocker|webview failed" | ForEach-Object { $_.Line }
+            $small = New-Object System.Drawing.Bitmap $bmp, 800, ([int](800 * $bmp.Height / $bmp.Width))
+            $ms = New-Object System.IO.MemoryStream
+            $small.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+            "SCREENSHOT-$name-BEGIN"
+            [Convert]::ToBase64String($ms.ToArray())
+            "SCREENSHOT-$name-END"
+          }
+          Visit "http://127.0.0.1:8765/" "local"
+          Visit "https://leagueoflegends.fandom.com/wiki/Jinx" "fandom"
+          Stop-Process $server -Force
+
+  windows-import:
+    # Imports from real Chrome and Firefox profiles made on the runner, then
+    # checks that an imported password is saved into WebView2's password
+    # manager when RBz restarts, and filled in on a sign-in page.
+    needs: windows-exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p rbz-import --example import_probe
+      - uses: actions/download-artifact@v4
+        with:
+          name: rbz-windows-x64
+      - name: Read real Chrome and Firefox profiles
+        shell: pwsh
+        run: |
+          $chrome = "C:\Program Files\Google\Chrome\Application\chrome.exe"
+          if (Test-Path $chrome) {
+            $data = Join-Path $env:LOCALAPPDATA "Google\Chrome\User Data"
+            foreach ($u in @("https://github.com/", "https://en.wikipedia.org/wiki/Rust_(programming_language)")) {
+              Start-Process $chrome -ArgumentList "--headless=new", "--no-first-run", "--user-data-dir=`"$data`"", "--dump-dom", $u -Wait -RedirectStandardOutput chrome-dom.txt
+            }
+          } else { "Chrome is not installed on this runner" }
+          $firefox = "C:\Program Files\Mozilla Firefox\firefox.exe"
+          if (Test-Path $firefox) {
+            Start-Process $firefox -ArgumentList "-CreateProfile", "ci" -Wait
+            Start-Process $firefox -ArgumentList "-headless", "-P", "ci", "--screenshot", "ff.png", "https://github.com/" -Wait
+          } else { "Firefox is not installed on this runner" }
+          ./target/release/examples/import_probe.exe list
+      - name: Save an imported password into WebView2 and fill it in
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          New-Item -ItemType Directory -Force login | Out-Null
+          @"
+          <!doctype html><title>Sign in</title>
+          <form action="/done" method="post">
+            <input id="email" name="email" autocomplete="username">
+            <input id="password" name="password" type="password" autocomplete="current-password">
+            <button>Sign in</button>
+          </form>
+          <script>
+          setInterval(function () {
+            var p = document.getElementById('password');
+            var filled = p.value.length > 0 || p.matches(':-webkit-autofill');
+            if (filled && document.title !== 'AUTOFILLED') document.title = 'AUTOFILLED';
+          }, 300);
+          </script>
+          "@ | Out-File -Encoding utf8NoBOM login/login.html
+          $server = Start-Process python -ArgumentList "-m", "http.server", "8766", "--directory", "login" -PassThru
+          $dir = Join-Path $env:APPDATA "RBz"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          "a`thttp://127.0.0.1:8766/login.html`tSign in" | Out-File -Encoding utf8NoBOM (Join-Path $dir "session.tsv")
+          function Run($seconds) {
+            $p = Start-Process ./rbz.exe -PassThru -RedirectStandardError rbz-err.txt
+            Start-Sleep $seconds
+            $p.Refresh(); Write-Host "window title: $($p.MainWindowTitle)"
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $null = $p.CloseMainWindow(); Start-Sleep 5
+            if (-not $p.HasExited) { Stop-Process $p -Force }
+            Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep 2
+            Get-Content rbz-err.txt | Write-Host
+            $bmp
+          }
+          # The first run sets up the WebView2 profile and its password store.
+          $null = Run 15
+          ./target/release/examples/import_probe.exe stage (Join-Path $dir "pending-logins.bin") "http://127.0.0.1:8766" "http://127.0.0.1:8766/login.html"
+          $bmp = Run 25
+          $small = New-Object System.Drawing.Bitmap $bmp, 800, ([int](800 * $bmp.Height / $bmp.Width))
+          $ms = New-Object System.IO.MemoryStream
+          $small.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+          "SCREENSHOT-login-BEGIN"
+          [Convert]::ToBase64String($ms.ToArray())
+          "SCREENSHOT-login-END"
+          Stop-Process $server -Force
+          $left = Test-Path (Join-Path $dir "pending-logins.bin")
+          "pending file left behind: $left"
+          $saved = ./target/release/examples/import_probe.exe saved (Join-Path $env:LOCALAPPDATA "RBz\Profile\EBWebView")
+          $saved
+          if ($left -or -not ($saved -match "ci@example.com")) { exit 1 }
+
   windows-smoke:
     # Launches the browser on a Windows runner and screenshots it, to catch
     # problems that only show up when the window is actually on screen.
@@ -60,6 +233,18 @@ jobs:
             $bmp.Save("smoke/$name.png")
           }
           New-Item -ItemType Directory -Force smoke | Out-Null
+          # Seed some history so the search bar has something to suggest.
+          $t = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 600
+          $dir = Join-Path $env:APPDATA "RBz"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $lines = @()
+          foreach ($u in @("https://www.youtube.com/", "https://www.youtube.com/watch?v=abc",
+                           "https://www.youtube.com/", "https://www.google.com/search?q=rust+language",
+                           "https://github.com/", "https://www.youtube.com/")) {
+            $t += 1; $lines += "V`t$t`t$u"; $lines += "T`t$t`tPage $t"
+          }
+          $lines -join "`n" | Out-File -Encoding utf8NoBOM (Join-Path $dir "history.tsv")
+          $env:RBZ_DEBUG = "1"
           $p = Start-Process target/debug/rbz.exe -PassThru `
             -RedirectStandardOutput smoke/stdout.txt -RedirectStandardError smoke/stderr.txt
           Start-Sleep 15
@@ -70,17 +255,205 @@ jobs:
           Shot "after-30s"
           "idle CPU over 15 s: $([math]::Round($cpu2 - $cpu1, 2)) s (rbz.exe only, excludes WebView2 processes)"
           "responding: $($p.Responding) exited: $($p.HasExited)" | Out-File smoke/status.txt
+
+          # Drive the search bar: Ctrl+T, type, then the sidebar address bar.
+          $shell = New-Object -ComObject WScript.Shell
+          $null = $shell.AppActivate($p.Id); Start-Sleep 1
+          [System.Windows.Forms.SendKeys]::SendWait("^t"); Start-Sleep 2
+          Shot "ctrl-t"
+          [System.Windows.Forms.SendKeys]::SendWait("you"); Start-Sleep 2
+          Shot "ctrl-t-you"
+          [System.Windows.Forms.SendKeys]::SendWait("{ESC}"); Start-Sleep 1
+          [System.Windows.Forms.SendKeys]::SendWait("^l"); Start-Sleep 1
+          [System.Windows.Forms.SendKeys]::SendWait("you"); Start-Sleep 2
+          Shot "address-you"
+
+          # Click into the page, then zoom in twice and find text from there.
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public struct RECT { public int Left, Top, Right, Bottom; }
+          public static class Win {
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e);
+            [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+            [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
+            [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool r);
+          }
+          public struct POINT { public int X, Y; }
+          "@
+          [System.Windows.Forms.SendKeys]::SendWait("{ESC}"); Start-Sleep 1
+          $p.Refresh(); $r = New-Object RECT
+          $null = [Win]::GetWindowRect($p.MainWindowHandle, [ref]$r)
+          [Win]::SetCursorPos($r.Left + 700, $r.Top + 450) | Out-Null
+          [Win]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+          Start-Sleep 1
+          [System.Windows.Forms.SendKeys]::SendWait("^="); Start-Sleep 1
+          [System.Windows.Forms.SendKeys]::SendWait("^="); Start-Sleep 1
+          [System.Windows.Forms.SendKeys]::SendWait("^f"); Start-Sleep 1
+          [System.Windows.Forms.SendKeys]::SendWait("Google"); Start-Sleep 2
+          Shot "zoom-find"
+
+          # Window buttons live on the toolbar, which drops down when the
+          # mouse reaches the top edge: reveal it, then use them.
+          function ToScreen($x, $y) {
+            $pt = New-Object POINT; $pt.X = $x; $pt.Y = $y
+            $null = [Win]::ClientToScreen($p.MainWindowHandle, [ref]$pt); $pt
+          }
+          function Glide($x, $y) {
+            $pt = ToScreen $x 1
+            [Win]::SetCursorPos($pt.X, $pt.Y) | Out-Null; Start-Sleep -Milliseconds 500
+            foreach ($yy in @(8, 14, $y)) { $pt = ToScreen $x $yy; [Win]::SetCursorPos($pt.X, $pt.Y) | Out-Null; Start-Sleep -Milliseconds 120 }
+            Start-Sleep -Milliseconds 200
+          }
+          function ClickClient($x, $y) {
+            for ($i = 3; $i -ge 0; $i--) { $pt = ToScreen ($x - 6 * $i) ($y + 4 * $i); [Win]::SetCursorPos($pt.X, $pt.Y) | Out-Null; Start-Sleep -Milliseconds 60 }
+            Start-Sleep -Milliseconds 150
+            [Win]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80
+            [Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+          }
+          function ClickTop($fromRight) {
+            $c = New-Object RECT; $null = [Win]::GetClientRect($p.MainWindowHandle, [ref]$c)
+            Glide ($c.Right - $fromRight) 20
+            [Win]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80
+            [Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+          }
+          # The runner's screen is small: fit the window on it first.
+          $null = [Win]::MoveWindow($p.MainWindowHandle, 20, 20, 960, 680, $true); Start-Sleep 2
+          "--- click page $([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"; ClickClient 600 300; Start-Sleep 1
+          # Catch the toolbar part way through sliding down over the page.
+          $pt = ToScreen 300 2; [Win]::SetCursorPos($pt.X, $pt.Y) | Out-Null; Start-Sleep -Milliseconds 60; Shot "slide"
+          $pt = ToScreen 300 300; [Win]::SetCursorPos($pt.X, $pt.Y) | Out-Null; Start-Sleep 2
+          Glide 300 20; Shot "toolbar"
+          # The ⋯ menu at the top of the sidebar.
+          ClickClient 20 20; Start-Sleep 1; Shot "menu"
+          ClickClient 20 20; Start-Sleep 1
+          $null = [Win]::GetWindowRect($p.MainWindowHandle, [ref]$r); "rect before: $($r.Left),$($r.Top) $($r.Right),$($r.Bottom) zoomed=$([Win]::IsZoomed($p.MainWindowHandle))"
+          ClickTop 69; Start-Sleep 2
+          $null = [Win]::GetWindowRect($p.MainWindowHandle, [ref]$r); "after maximize click: $($r.Left),$($r.Top) $($r.Right),$($r.Bottom) zoomed=$([Win]::IsZoomed($p.MainWindowHandle))"
+          ClickTop 69; Start-Sleep 2
+          $null = [Win]::GetWindowRect($p.MainWindowHandle, [ref]$r); "after restore click: $($r.Left),$($r.Top) $($r.Right),$($r.Bottom) zoomed=$([Win]::IsZoomed($p.MainWindowHandle))"
+          Glide 500 20
+          [Win]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 300
+          $pt = ToScreen 500 20
+          for ($i = 1; $i -le 10; $i++) { [Win]::SetCursorPos($pt.X + 10 * $i, $pt.Y + 5 * $i) | Out-Null; Start-Sleep -Milliseconds 50 }
+          [Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep 1
+          $null = [Win]::GetWindowRect($p.MainWindowHandle, [ref]$r); "after drag: $($r.Left),$($r.Top) $($r.Right),$($r.Bottom)"
+          # Back on screen, so the close button is not past the screen's edge.
+          $null = [Win]::MoveWindow($p.MainWindowHandle, 20, 20, 960, 680, $true); Start-Sleep 1
+          ClickTop 23; Start-Sleep 3
+          $p.Refresh(); "after close click: exited=$($p.HasExited)"
+
           if (-not $p.HasExited) { Stop-Process $p -Force }
           Start-Sleep 2
           Get-Content smoke/status.txt, smoke/stderr.txt, smoke/stdout.txt
-          # Print a small copy of the last screenshot so it can be read from the job log.
-          $img = [System.Drawing.Image]::FromFile("$PWD/smoke/after-30s.png")
-          $small = New-Object System.Drawing.Bitmap $img, 640, ([int](640 * $img.Height / $img.Width))
-          $ms = New-Object System.IO.MemoryStream
-          $small.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-          "SCREENSHOT-BASE64-BEGIN"
-          [Convert]::ToBase64String($ms.ToArray())
-          "SCREENSHOT-BASE64-END"
+          # Print small copies of the screenshots so they can be read from the job log.
+          foreach ($name in @("zoom-find", "slide", "toolbar", "menu")) {
+            $img = [System.Drawing.Image]::FromFile("$PWD/smoke/$name.png")
+            $small = New-Object System.Drawing.Bitmap $img, 800, ([int](800 * $img.Height / $img.Width))
+            $ms = New-Object System.IO.MemoryStream
+            $small.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+            "SCREENSHOT-$name-BEGIN"
+            [Convert]::ToBase64String($ms.ToArray())
+            "SCREENSHOT-$name-END"
+          }
+      - name: Live view between two browsers
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public struct POINT { public int X, Y; }
+          public static class W2 {
+            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e);
+            [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+            [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool r);
+          }
+          "@
+          function Shot($name) {
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("smoke/$name.png")
+          }
+          function Click($h, $x, $y) {
+            for ($i = 3; $i -ge 0; $i--) {
+              $pt = New-Object POINT; $pt.X = $x - 6 * $i; $pt.Y = $y + 4 * $i
+              $null = [W2]::ClientToScreen($h, [ref]$pt); [W2]::SetCursorPos($pt.X, $pt.Y) | Out-Null
+              Start-Sleep -Milliseconds 60
+            }
+            Start-Sleep -Milliseconds 150
+            [W2]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80
+            [W2]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+          }
+          New-Item -ItemType Directory -Force smoke | Out-Null
+          # A stand-in for the Firebase relay, with the same REST paths.
+          @'
+          import http.server, json, re, sys
+          store = {}
+          class H(http.server.BaseHTTPRequestHandler):
+              def log_message(self, *a): sys.stderr.write(self.command + " " + self.path + "\n"); sys.stderr.flush()
+              def do_PUT(self):
+                  m = re.fullmatch(r"/rbz/([0-9a-fv]+)/([0-9a-f]+)\.json", self.path)
+                  body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                  if not m: self.send_response(400); self.end_headers(); return
+                  store.setdefault(m[1], {})[m[2]] = json.loads(body)
+                  sys.stderr.write("  stored %d bytes\n" % len(body))
+                  self.send_response(200); self.end_headers(); self.wfile.write(body)
+              def do_GET(self):
+                  m = re.fullmatch(r"/rbz/([0-9a-fv]+)(?:/([0-9a-f]+))?\.json", self.path)
+                  value = None
+                  if m: value = store.get(m[1]) if not m[2] else store.get(m[1], {}).get(m[2])
+                  out = json.dumps(value).encode()
+                  self.send_response(200); self.end_headers(); self.wfile.write(out)
+          http.server.HTTPServer(("127.0.0.1", 8766), H).serve_forever()
+          '@ -replace '(?m)^          ', '' | Out-File -Encoding utf8NoBOM smoke/relay.py
+          $relay = Start-Process python -ArgumentList "smoke/relay.py" -PassThru -RedirectStandardError smoke/relay.txt
+          $code = "rbz-" + [Convert]::ToBase64String([byte[]](1..24)).Replace("+", "-").Replace("/", "_")
+          $procs = @{}
+          foreach ($who in @(@("A", "Anna", "aaaa0001", "https://example.com/"), @("B", "Sam", "bbbb0002", "https://example.org/"))) {
+            $root = Join-Path $env:RUNNER_TEMP "rbz-$($who[0])"
+            $cfg = Join-Path $root "Roaming\RBz"; New-Item -ItemType Directory -Force $cfg | Out-Null
+            "a`t$($who[3])`tPage" | Out-File -Encoding utf8NoBOM (Join-Path $cfg "session.tsv")
+            "share_relay`thttp://127.0.0.1:8766`nshare_code`t$code`nshare_device`t$($who[2])`nshare_name`t$($who[1])`n" |
+              Out-File -Encoding utf8NoBOM (Join-Path $cfg "settings.tsv")
+            $env:APPDATA = Join-Path $root "Roaming"; $env:LOCALAPPDATA = Join-Path $root "Local"
+            $env:RBZ_DEBUG = "1"
+            $procs[$who[0]] = Start-Process target/debug/rbz.exe -PassThru -NoNewWindow `
+              -RedirectStandardOutput "smoke/live-$($who[0]).out" -RedirectStandardError "smoke/live-$($who[0]).err"
+            Start-Sleep 12
+          }
+          $a = $procs["A"]; $b = $procs["B"]; $a.Refresh(); $b.Refresh()
+          # Side by side, so both pages are on screen.
+          $null = [W2]::MoveWindow($a.MainWindowHandle, 0, 0, 640, 720, $true)
+          $null = [W2]::MoveWindow($b.MainWindowHandle, 384, 0, 640, 720, $true)
+          Start-Sleep 8
+          Shot "live-before"
+          # Sam clicks Anna's tab, under "Anna's tabs" in his sidebar.
+          Click $b.MainWindowHandle 110 240; Start-Sleep 12
+          Shot "live"
+          "relay requests:"; Get-Content smoke/relay.txt | Select-String "v/" | Select-Object -Last 5
+          "frames stored: $((Get-Content smoke/relay.txt | Select-String 'PUT /rbz/[0-9a-f]+v/').Count)"
+          foreach ($who in @("A", "B")) {
+            "--- $who"
+            Get-Content "smoke/live-$who.err" | Where-Object { $_ -notmatch "ShareTick|ShareResult|FrameTick|Favicon|ToolbarFrame" } |
+              Select-Object -Last 25 | ForEach-Object { "live-${who}: " + $_.Substring(0, [Math]::Min(170, $_.Length)) }
+          }
+          Stop-Process $a, $b, $relay -Force -ErrorAction SilentlyContinue
+          foreach ($name in @("live-before", "live")) {
+            $img = [System.Drawing.Image]::FromFile("$PWD/smoke/$name.png")
+            $small = New-Object System.Drawing.Bitmap $img, 800, ([int](800 * $img.Height / $img.Width))
+            $ms = New-Object System.IO.MemoryStream
+            $small.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+            "SCREENSHOT-$name-BEGIN"
+            [Convert]::ToBase64String($ms.ToArray())
+            "SCREENSHOT-$name-END"
+          }
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -1,20 +1,36 @@
 //! RBz: a lightweight, Zen-style browser shell written in Rust.
 //!
-//! Milestone 1: one window, one webview, an address bar and
-//! back / forward / reload. The page itself is rendered by the engine
-//! (see `rbz-engine`); this crate only draws the browser chrome.
+//! The window is a vertical sidebar (navigation, address bar, tabs) next to
+//! the page. Pages are rendered by the engine (see `rbz-engine`), one webview
+//! per tab; this crate only draws the browser chrome.
 
 // Release builds on Windows open without a console window.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod bookmarks;
+mod favicon;
+mod history;
+mod icons;
+mod import;
+mod omnibox;
+mod partner;
+mod session;
+mod settings;
+mod toolbar;
+mod zoom;
+
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iced::futures::{Stream, StreamExt};
-
-use iced::widget::{button, column, container, row, text, text_input};
+use iced::keyboard::{self, key};
+use iced::widget::text::Wrapping;
+use iced::widget::{
+    button, column, container, mouse_area, row, scrollable, stack, text, text_input,
+};
 use iced::window::{self, Window};
 use iced::{
     Background, Border, Color, Element, Event, Length, Size, Subscription, Task, Theme, mouse,
@@ -22,21 +38,62 @@ use iced::{
 use raw_window_handle::{HandleError, HasWindowHandle, WindowHandle};
 use rbz_engine::{Bounds, Engine, EngineEvent, WryEngine, normalize_input};
 
-const HOME_URL: &str = "https://www.google.com";
-const TOOLBAR_HEIGHT: f32 = 48.0;
-const INITIAL_SIZE: Size = Size::new(1200.0, 800.0);
+const SIDEBAR_WIDTH: f32 = 260.0;
+/// Gap around the page, so it sits on the sidebar background like a card.
+const PAGE_MARGIN: f32 = 8.0;
+const INITIAL_SIZE: Size = Size::new(1280.0, 800.0);
+/// Webviews kept alive at once. Older background tabs are unloaded and
+/// reload from their URL when selected again.
+const MAX_LIVE_TABS: usize = 5;
+/// Pinned tiles per row, and their height.
+const PIN_COLUMNS: usize = 3;
+const PIN_TILE_HEIGHT: f32 = 44.0;
+/// Height of the top toolbar (window buttons, navigation, bookmarks).
+const TOOLBAR_HEIGHT: f32 = 40.0;
+const ADDRESS_ID: &str = "address";
+const COMMAND_ID: &str = "command";
+const FIND_ID: &str = "find";
+/// Window and taskbar icon: 64x64 raw RGBA made from assets/icon.png.
+const ICON_RGBA: &[u8] = include_bytes!("../../../assets/icon-64.rgba");
+const ICON_SIZE: u32 = 64;
+
+type TabId = u64;
+/// Events from the toolbar webview carry this id.
+const TOOLBAR_ID: TabId = TabId::MAX;
+/// How long the toolbar takes to slide in or out.
+const TOOLBAR_SLIDE: Duration = Duration::from_millis(150);
+/// In compact mode, how long the toolbar waits for the mouse to come onto
+/// it after the top edge showed it.
+const TOOLBAR_GRACE: Duration = Duration::from_millis(900);
 
 thread_local! {
     // Webviews are not `Send`, so they live on the main (UI) thread, which is
     // where iced runs both `update` and `window::run` callbacks.
-    static ENGINE: RefCell<Option<WryEngine>> = const { RefCell::new(None) };
+    static ENGINES: RefCell<HashMap<TabId, WryEngine>> = RefCell::new(HashMap::new());
+    static TOOLBAR: RefCell<Option<WryEngine>> = const { RefCell::new(None) };
+}
+
+fn with_toolbar(f: impl FnOnce(&WryEngine)) {
+    TOOLBAR.with_borrow(|toolbar| {
+        if let Some(toolbar) = toolbar {
+            f(toolbar);
+        }
+    });
+}
+
+fn with_engine(id: TabId, f: impl FnOnce(&WryEngine)) {
+    ENGINES.with_borrow(|engines| {
+        if let Some(engine) = engines.get(&id) {
+            f(engine);
+        }
+    });
 }
 
 /// Engine events travel from webview callbacks to the iced runtime through
 /// this channel, so the UI only updates (and redraws) when something happens.
 struct EventChannel {
-    tx: UnboundedSender<EngineEvent>,
-    rx: Mutex<Option<UnboundedReceiver<EngineEvent>>>,
+    tx: UnboundedSender<(TabId, EngineEvent)>,
+    rx: Mutex<Option<UnboundedReceiver<(TabId, EngineEvent)>>>,
 }
 
 fn event_channel() -> &'static EventChannel {
@@ -54,15 +111,7 @@ fn engine_events() -> impl Stream<Item = Message> {
     let rx = event_channel().rx.lock().ok().and_then(|mut rx| rx.take());
     iced::futures::stream::iter(rx)
         .flatten()
-        .map(Message::Engine)
-}
-
-fn with_engine(f: impl FnOnce(&WryEngine)) {
-    ENGINE.with_borrow(|engine| {
-        if let Some(engine) = engine {
-            f(engine);
-        }
-    });
+        .map(|(id, event)| Message::Engine(id, event))
 }
 
 fn main() -> iced::Result {
@@ -71,13 +120,34 @@ fn main() -> iced::Result {
         eprintln!("rbz: could not initialise the platform toolkit: {err}");
         std::process::exit(1);
     }
+    rbz_engine::blocker::start_loading();
 
     iced::application(Browser::new, Browser::update, Browser::view)
         .title(Browser::title)
         .subscription(Browser::subscription)
         .theme(Theme::Dark)
-        .window_size(INITIAL_SIZE)
+        .window(window::Settings {
+            size: INITIAL_SIZE,
+            // No system title bar: the sidebar has its own window buttons
+            // and drag area, like other browsers.
+            decorations: false,
+            icon: window::icon::from_rgba(ICON_RGBA.to_vec(), ICON_SIZE, ICON_SIZE).ok(),
+            ..window::Settings::default()
+        })
         .run()
+}
+
+/// Where RBz keeps its settings and session.
+fn config_dir() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let base = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    }?;
+    Some(base.join("RBz"))
 }
 
 /// wry can only embed a child webview into an X11 window on Linux, so run
@@ -93,165 +163,2844 @@ fn prefer_x11() {
     }
 }
 
+#[derive(Debug)]
+struct Tab {
+    id: TabId,
+    title: String,
+    url: String,
+    loading: bool,
+    /// Pinned tabs sit at the top, are never closed or unloaded
+    /// automatically, and come back after a restart.
+    pinned: bool,
+    /// When the tab was last selected, for unloading the oldest ones.
+    last_active: u64,
+    /// Kept out of tab sharing.
+    private: bool,
+}
+
+impl Tab {
+    fn label(&self) -> &str {
+        if !self.title.is_empty() {
+            &self.title
+        } else if self.url.is_empty() || self.url == "about:blank" {
+            "New tab"
+        } else {
+            &self.url
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Browser {
     window: Option<window::Id>,
     size: Size,
+    tabs: Vec<Tab>,
+    active: TabId,
+    next_id: TabId,
+    clock: u64,
     address: String,
-    title: String,
-    loading: bool,
     error: Option<String>,
+    /// The tab whose right-click menu is open.
+    menu: Option<TabId>,
+    history: history::History,
+    /// Whether the sidebar shows history instead of tabs.
+    show_history: bool,
+    history_query: String,
+    /// Set while the sidebar address bar is being edited.
+    editing: Option<omnibox::Omnibox>,
+    /// The centered command bar (Ctrl+T), when open. Enter opens a new tab.
+    command: Option<omnibox::Omnibox>,
+    /// A picture of the page shown dimmed behind the command bar, since the
+    /// real page has to be hidden for the bar to be drawn over it.
+    snapshot: Option<iced::widget::image::Handle>,
+    /// Site icons by host, and the hosts already asked for.
+    favicons: HashMap<String, iced::widget::image::Handle>,
+    favicon_requested: std::collections::HashSet<String>,
+    /// The pinned tile under the mouse, which shows its − button.
+    hovered_pin: Option<TabId>,
+    zoom: zoom::Zoom,
+    /// Addresses of closed tabs, most recent last, for Ctrl+Shift+T.
+    closed: Vec<String>,
+    /// The find-in-page bar (Ctrl+F), when open.
+    find: Option<FindBar>,
+    settings: settings::Settings,
+    /// Whether the sidebar shows settings instead of tabs.
+    show_settings: bool,
+    /// Settings › Import from another browser, when open.
+    import: Option<import::Panel>,
+    /// Briefly true after Copy link, to show a check mark.
+    copied: bool,
+    bookmarks: bookmarks::Bookmarks,
+    /// The ⋯ menu or the bookmarks list, when open.
+    overlay: Option<Overlay>,
+    /// Whether the mouse is over the top edge or the toolbar, which shows
+    /// the toolbar in compact mode.
+    toolbar_hover: bool,
+    /// When the top edge showed the toolbar, until the mouse comes onto it.
+    hover_since: Option<Instant>,
+    /// How far the toolbar has slid down, from 0 (hidden) to 1 (shown),
+    /// and the slide in progress: when it started and where from.
+    toolbar_pos: f32,
+    slide: Option<(Instant, f32)>,
+    /// What the toolbar was last told to show; None until it has loaded.
+    toolbar_state: Option<toolbar::State>,
+    hide_sidebar: bool,
+    /// Tab sharing: what the other browser has open, the last problem
+    /// reaching the relay, whether an exchange is running, and what was last
+    /// sent and when (it is sent again when it changes, or to say we're on).
+    partners: Vec<partner::Partner>,
+    share_error: Option<String>,
+    share_busy: bool,
+    share_sent: Option<(String, Instant)>,
+    window_focused: bool,
+    /// Watching a video together with the other browser.
+    together: Option<Together>,
+    /// Watching the other browser's tab live.
+    live: Option<LiveView>,
+    /// Whether a live view picture is being taken or sent.
+    frame_busy: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Together {
+    device: String,
+    name: String,
+    /// Our tab with the video.
+    tab: TabId,
+    /// Whether we started it (by clicking their video), rather than them.
+    started_here: bool,
+    /// Our last play, pause or seek, which the other side follows.
+    mine: Option<partner::Media>,
+    /// Their last action we have applied, and one waiting to apply.
+    applied: u64,
+    pending: Option<partner::Media>,
+}
+
+#[derive(Debug, Clone)]
+struct LiveView {
+    device: String,
+    name: String,
+    title: String,
+    url: String,
+    picture: Option<iced::widget::image::Handle>,
+    /// They are on a tab they keep private.
+    private: bool,
+    busy: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Overlay {
+    AppMenu,
+    Bookmarks,
+}
+
+#[derive(Debug, Default)]
+struct FindBar {
+    query: String,
+    /// Matches on the page, and which one is selected (from 1).
+    count: u32,
+    index: u32,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
     WindowReady(Option<window::Id>),
-    EngineCreated(Result<(), String>),
+    WebviewCreated(TabId, Result<(), String>),
     Resized(window::Id, Size),
     AddressChanged(String),
     Go,
     Back,
     Forward,
     Reload,
+    NewTab,
+    SelectTab(TabId),
+    CloseTab(TabId),
+    CloseActiveTab,
+    /// The − / ✕ button on a tab: unloads a loaded tab, closes an unloaded one.
+    TabButton(TabId),
+    UnloadTab(TabId),
+    TogglePin(TabId),
+    ReloadTab(TabId),
+    OpenMenu(TabId),
+    CloseMenu,
+    ToggleHistory,
+    HistoryQuery(String),
+    OpenFromHistory(String),
+    ClearHistory,
+    FocusAddress,
+    /// Whether the address bar has keyboard focus, checked after a click.
+    AddressFocused(bool),
+    CommandChanged(String),
+    CommandSubmit,
+    CloseCommand,
+    MoveSelection(i32),
+    OpenSuggestion {
+        url: String,
+        new_tab: bool,
+    },
+    Noop,
     ChromeClicked,
-    Engine(EngineEvent),
+    Favicon(String, Option<Vec<u8>>),
+    /// Closes every tab that isn't pinned, like Zen's Clear.
+    ClearTabs,
+    HoverPin(Option<TabId>),
+    Zoom(zoom::Step),
+    /// Reopens the most recently closed tab (Ctrl+Shift+T).
+    ReopenClosed,
+    /// Moves to the next (1) or previous (-1) tab (Ctrl+Tab).
+    CycleTab(i32),
+    /// Ctrl+1..8 picks that tab, Ctrl+9 the last one.
+    SelectIndex(usize),
+    ToggleSettings,
+    SetSearch(settings::SearchEngine),
+    HomeChanged(String),
+    SetBlockAds(bool),
+    SetPauseVideo(bool),
+    ResetAllZoom,
+    CopyLink,
+    CopiedDone,
+    WindowDrag,
+    WindowMinimize,
+    WindowMaximize,
+    WindowClose,
+    WindowResize(window::Direction),
+    ToolbarHover(bool),
+    ToolbarCreated(Result<(), String>),
+    /// A frame of the toolbar sliding in or out.
+    ToolbarFrame,
+    ToggleSidebar,
+    OpenOverlay(Overlay),
+    CloseOverlay,
+    /// Adds or removes the current page from bookmarks.
+    ToggleBookmark,
+    OpenBookmark(String),
+    RemoveBookmark(String),
+    SetCompactToolbar(bool),
+    OpenFind,
+    FindChanged(String),
+    /// Next match, or the previous one when true.
+    FindNext(bool),
+    CloseFind,
+    Engine(TabId, EngineEvent),
     PumpPlatform,
+    ShareTick,
+    ShareResult(Result<Vec<partner::Partner>, String>),
+    SetShareRelay(String),
+    SetShareCode(String),
+    SetShareName(String),
+    NewShareCode,
+    CopyShareCode,
+    ToggleSharePause,
+    TogglePrivate(TabId),
+    /// Their tab was clicked: watch it live, or watch its video together.
+    PartnerTab(String, String),
+    StopTogether,
+    StopLive,
+    OpenLivePage,
+    FrameTick,
+    FrameSent(Result<(), String>),
+    FrameFetched(Result<Option<partner::Frame>, String>),
+    WindowFocus(bool),
+    Import(import::Msg),
 }
 
 impl Browser {
     fn new() -> (Self, Task<Message>) {
-        let browser = Self {
+        let mut browser = Self {
             size: INITIAL_SIZE,
-            address: HOME_URL.to_string(),
             ..Self::default()
+        };
+        browser.history = history::History::load();
+        browser.zoom = zoom::Zoom::load();
+        browser.settings = settings::Settings::load();
+        browser.bookmarks = bookmarks::Bookmarks::load();
+        browser.apply_settings();
+        // Before any webview exists, while the password store is free.
+        import::apply_pending_logins();
+        // Restore the last session: tabs come back unloaded, except the one
+        // that was active, which loads once the window is ready.
+        let mut active = None;
+        for saved in session::load() {
+            let id = browser.add_tab(saved.url);
+            if let Some(tab) = browser.tab_mut(id) {
+                tab.title = saved.title;
+                tab.pinned = saved.pinned;
+                tab.private = saved.private;
+            }
+            if saved.active {
+                active = Some(id);
+            }
+        }
+        browser.tabs.sort_by_key(|t| !t.pinned);
+        browser.active = match (active, browser.tabs.first()) {
+            (Some(id), _) => id,
+            (None, Some(first)) => first.id,
+            (None, None) => browser.add_tab(browser.settings.home.clone()),
         };
         (browser, window::oldest().map(Message::WindowReady))
     }
 
     fn title(&self) -> String {
-        if self.title.is_empty() {
-            "RBz".to_string()
-        } else {
-            format!("{} - RBz", self.title)
+        match self.active_tab() {
+            Some(tab) if !tab.title.is_empty() => format!("{} - RBz", tab.title),
+            _ => "RBz".to_string(),
         }
+    }
+
+    fn active_tab(&self) -> Option<&Tab> {
+        self.tabs.iter().find(|t| t.id == self.active)
+    }
+
+    fn tab_mut(&mut self, id: TabId) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
     }
 
     fn page_bounds(&self) -> Bounds {
+        let left = self.left_inset();
+        let top = self.top_inset();
         Bounds {
-            x: 0.0,
-            y: f64::from(TOOLBAR_HEIGHT),
-            width: f64::from(self.size.width),
-            height: f64::from((self.size.height - TOOLBAR_HEIGHT).max(1.0)),
+            x: f64::from(left),
+            y: f64::from(top),
+            width: f64::from((self.size.width - left - PAGE_MARGIN).max(1.0)),
+            height: f64::from((self.size.height - top - PAGE_MARGIN).max(1.0)),
         }
     }
 
+    /// The toolbar is always shown, or in compact mode only while the
+    /// mouse is at the top of the window or one of its menus is open.
+    fn toolbar_shown(&self) -> bool {
+        !self.settings.compact_toolbar || self.toolbar_hover || self.overlay.is_some()
+    }
+
+    /// In compact mode the toolbar slides over the page, so the page does
+    /// not move; otherwise the page sits below it.
+    fn top_inset(&self) -> f32 {
+        if self.settings.compact_toolbar {
+            PAGE_MARGIN
+        } else {
+            TOOLBAR_HEIGHT
+        }
+    }
+
+    /// Puts the toolbar where its slide has got to.
+    fn place_toolbar(&self) {
+        let pos = self.toolbar_pos;
+        // Over the page only; the sidebar has its own buttons.
+        let left = if self.hide_sidebar {
+            0.0
+        } else {
+            SIDEBAR_WIDTH
+        };
+        let bounds = Bounds {
+            x: f64::from(left),
+            y: f64::from(TOOLBAR_HEIGHT * (pos - 1.0)),
+            width: f64::from((self.size.width - left).max(1.0)),
+            height: f64::from(TOOLBAR_HEIGHT),
+        };
+        with_toolbar(|t| {
+            t.set_bounds(bounds);
+            t.set_visible(pos > 0.0);
+        });
+    }
+
+    /// Starts the toolbar sliding if it should be shown or hidden, and sends
+    /// it what changed. Runs after every message.
+    fn sync_toolbar(&mut self) {
+        if let Some(since) = self.hover_since
+            && self.toolbar_hover
+            && since.elapsed() > TOOLBAR_GRACE
+        {
+            // The mouse touched the top edge but never came onto the bar.
+            self.toolbar_hover = false;
+            self.hover_since = None;
+        }
+        let target = if self.toolbar_shown() { 1.0 } else { 0.0 };
+        match self.slide {
+            Some((start, from)) => {
+                let t = (start.elapsed().as_secs_f32() / TOOLBAR_SLIDE.as_secs_f32()).min(1.0);
+                let to = if from < target || (from == target && target == 1.0) {
+                    1.0
+                } else {
+                    0.0
+                };
+                if to != target {
+                    // Turned around half way.
+                    self.slide = Some((Instant::now(), self.toolbar_pos));
+                } else {
+                    // Ease out: quick at first, settling gently.
+                    let eased = 1.0 - (1.0 - t).powi(3);
+                    self.toolbar_pos = from + (to - from) * eased;
+                    if t >= 1.0 {
+                        self.toolbar_pos = to;
+                        self.slide = None;
+                    }
+                }
+                self.place_toolbar();
+            }
+            None if self.toolbar_pos != target => {
+                if self.settings.compact_toolbar || self.toolbar_pos != 0.0 {
+                    self.slide = Some((Instant::now(), self.toolbar_pos));
+                    if target > 0.0 {
+                        with_toolbar(|t| t.bring_to_front());
+                    }
+                } else {
+                    // Switching compact mode off: no need to animate.
+                    self.toolbar_pos = target;
+                    self.place_toolbar();
+                }
+            }
+            None => {}
+        }
+
+        let Some(sent) = &self.toolbar_state else {
+            return;
+        };
+        let state = toolbar::State {
+            loading: self.active_tab().is_some_and(|t| t.loading),
+            nav: self.hide_sidebar,
+            menu_open: self.overlay == Some(Overlay::AppMenu),
+            list_open: self.overlay == Some(Overlay::Bookmarks),
+            bookmarks: self
+                .bookmarks
+                .items()
+                .iter()
+                .take(40)
+                .map(|m| {
+                    (
+                        m.url.clone(),
+                        m.label().to_string(),
+                        site(&m.url).to_string(),
+                    )
+                })
+                .collect(),
+        };
+        if *sent != state {
+            with_toolbar(|t| t.run_script(&state.script()));
+            self.toolbar_state = Some(state);
+        }
+    }
+
+    fn create_toolbar(&self) -> Task<Message> {
+        let Some(window) = self.window else {
+            return Task::none();
+        };
+        let bounds = Bounds {
+            x: 0.0,
+            y: -f64::from(TOOLBAR_HEIGHT),
+            width: f64::from(self.size.width),
+            height: f64::from(TOOLBAR_HEIGHT),
+        };
+        window::run(window, move |window| {
+            let tx = event_channel().tx.clone();
+            let view = WryEngine::new_ui(
+                &Parent(window),
+                &toolbar::html(),
+                bounds,
+                toolbar::BACKGROUND,
+                move |event| {
+                    let _ = tx.unbounded_send((TOOLBAR_ID, event));
+                },
+            )?;
+            TOOLBAR.with_borrow_mut(|t| *t = Some(view));
+            Ok(())
+        })
+        .map(Message::ToolbarCreated)
+    }
+
+    /// A command from a toolbar button.
+    fn toolbar_command(&mut self, command: &str) -> Task<Message> {
+        let message = match command {
+            "ready" => {
+                // Send everything again now that it can be shown.
+                self.toolbar_state = Some(toolbar::State {
+                    loading: true,
+                    menu_open: true,
+                    ..toolbar::State::default()
+                });
+                return Task::none();
+            }
+            "enter" => {
+                self.toolbar_hover = true;
+                self.hover_since = None;
+                return Task::none();
+            }
+            "leave" => {
+                self.toolbar_hover = false;
+                self.hover_since = None;
+                return Task::none();
+            }
+            "menu" => Message::OpenOverlay(Overlay::AppMenu),
+            "bookmarks" => Message::OpenOverlay(Overlay::Bookmarks),
+            "sidebar" => Message::ToggleSidebar,
+            "back" => Message::Back,
+            "forward" => Message::Forward,
+            "reload" | "stop" => Message::Reload,
+            "drag" => Message::WindowDrag,
+            "min" => Message::WindowMinimize,
+            "max" => Message::WindowMaximize,
+            "close" => Message::WindowClose,
+            other => match other
+                .strip_prefix("open:")
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|n| self.bookmarks.items().get(n))
+            {
+                Some(mark) => Message::OpenBookmark(mark.url.clone()),
+                None => return Task::none(),
+            },
+        };
+        self.handle(message)
+    }
+
+    fn left_inset(&self) -> f32 {
+        if self.hide_sidebar {
+            PAGE_MARGIN
+        } else {
+            SIDEBAR_WIDTH
+        }
+    }
+
+    /// Moves the page to fit around the toolbar and sidebar.
+    fn relayout(&self) {
+        let bounds = self.page_bounds();
+        with_engine(self.active, |e| e.set_bounds(bounds));
+        self.place_toolbar();
+    }
+
+    /// Whether something is drawn where the page is, so the page has to be
+    /// swapped for a picture of itself.
+    fn page_covered(&self) -> bool {
+        self.live.is_some()
+            || self.command.is_some()
+            || self.overlay == Some(Overlay::Bookmarks)
+            || (self.overlay == Some(Overlay::AppMenu) && self.hide_sidebar)
+    }
+
+    fn cover_page(&mut self) {
+        self.snapshot = None;
+        // Take a picture of the page first where the engine can, so it
+        // stays visible (dimmed) behind; it is hidden once that arrives.
+        with_engine(self.active, |e| {
+            e.focus_parent();
+            if !e.capture() {
+                e.set_visible(false);
+            }
+        });
+    }
+
+    fn uncover_page(&mut self) {
+        if !self.page_covered() {
+            self.snapshot = None;
+            with_engine(self.active, |e| e.set_visible(true));
+        }
+    }
+
+    fn close_overlay(&mut self) {
+        if self.overlay.take().is_some() {
+            self.uncover_page();
+            self.relayout();
+        }
+    }
+
+    /// Adds a tab without loading it; returns its id.
+    fn add_tab(&mut self, url: String) -> TabId {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.tabs.push(Tab {
+            id,
+            title: String::new(),
+            url,
+            loading: false,
+            pinned: false,
+            last_active: 0,
+            private: false,
+        });
+        id
+    }
+
+    fn open_tab(&mut self, url: String) -> Task<Message> {
+        let id = self.add_tab(url);
+        self.activate(id)
+    }
+
+    /// Shows the given tab, creating its webview if it has none.
+    fn activate(&mut self, id: TabId) -> Task<Message> {
+        let task = self.show_tab(id);
+        self.save_session();
+        task
+    }
+
+    fn show_tab(&mut self, id: TabId) -> Task<Message> {
+        self.clock += 1;
+        let clock = self.clock;
+        let Some(tab) = self.tab_mut(id) else {
+            return Task::none();
+        };
+        tab.last_active = clock;
+        let url = tab.url.clone();
+        let previous = std::mem::replace(&mut self.active, id);
+        if previous != id {
+            // Leaving a tab stops its videos (YouTube keeps playing).
+            if self.settings.pause_background_video {
+                with_engine(previous, |e| e.pause_media());
+            }
+        }
+        self.address = url.clone();
+
+        let bounds = self.page_bounds();
+        let live = ENGINES.with_borrow(|engines| {
+            for (other, engine) in engines {
+                engine.set_visible(*other == id);
+            }
+            if let Some(engine) = engines.get(&id) {
+                engine.set_bounds(bounds);
+                true
+            } else {
+                false
+            }
+        });
+        if live {
+            return Task::none();
+        }
+
+        let Some(window) = self.window else {
+            return Task::none(); // created once the window is ready
+        };
+        window::run(window, move |window| {
+            let tx = event_channel().tx.clone();
+            let engine = WryEngine::new(&Parent(window), &url, bounds, move |event| {
+                let _ = tx.unbounded_send((id, event));
+            })?;
+            ENGINES.with_borrow_mut(|engines| engines.insert(id, engine));
+            Ok(())
+        })
+        .map(move |result| Message::WebviewCreated(id, result))
+    }
+
+    /// Drops the webviews of the least recently used background tabs, so
+    /// at most `MAX_LIVE_TABS` pages stay in memory. Pinned tabs count too,
+    /// and are unloaded only after every other background tab.
+    fn unload_old_tabs(&mut self) {
+        ENGINES.with_borrow_mut(|engines| {
+            while engines.len() > MAX_LIVE_TABS {
+                let oldest = self
+                    .tabs
+                    .iter()
+                    .filter(|t| t.id != self.active && engines.contains_key(&t.id))
+                    .min_by_key(|t| (t.pinned, t.last_active))
+                    .map(|t| t.id);
+                match oldest {
+                    Some(id) => {
+                        engines.remove(&id);
+                    }
+                    None => break,
+                }
+            }
+        });
+    }
+
+    fn is_loaded(id: TabId) -> bool {
+        ENGINES.with_borrow(|engines| engines.contains_key(&id))
+    }
+
+    /// Frees a tab's webview but keeps the tab, like Zen's "Unload".
+    fn unload_tab(&mut self, id: TabId) -> Task<Message> {
+        ENGINES.with_borrow_mut(|engines| engines.remove(&id));
+        if let Some(tab) = self.tab_mut(id) {
+            tab.loading = false;
+        }
+        if id != self.active {
+            return Task::none();
+        }
+        // Move to the nearest loaded tab, so the page area is not left empty.
+        let index = self.tabs.iter().position(|t| t.id == id).unwrap_or(0);
+        let next = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.id != id && Self::is_loaded(t.id))
+            .min_by_key(|(i, _)| i.abs_diff(index))
+            .map(|(_, t)| t.id);
+        match next {
+            Some(next) => self.activate(next),
+            None => Task::none(),
+        }
+    }
+
+    /// Tab sharing is set up: a relay and a valid pairing code.
+    fn sharing(&self) -> Option<(String, partner::Pairing)> {
+        Some((
+            partner::relay_base(&self.settings.share_relay)?,
+            partner::pairing(&self.settings.share_code)?,
+        ))
+    }
+
+    fn share_changed(&mut self) {
+        self.partners.clear();
+        self.share_error = None;
+        self.share_sent = None;
+        if self.settings.share_device.is_empty() {
+            self.settings.share_device = partner::new_device_id();
+        }
+        self.save_settings();
+    }
+
+    /// Sends our tabs if they changed (or every 15 s, so the other side
+    /// knows we're open) and fetches the other browser's.
+    fn share(&mut self) -> Task<Message> {
+        let Some((relay, pairing)) = self.sharing() else {
+            return Task::none();
+        };
+        if self.share_busy {
+            return Task::none();
+        }
+        let tabs = self
+            .tabs
+            .iter()
+            .filter(|t| !t.private && !t.url.is_empty() && t.url != "about:blank")
+            .map(|t| {
+                let mut audio = false;
+                with_engine(t.id, |e| audio = e.playing_audio());
+                partner::SharedTab {
+                    title: t.label().to_string(),
+                    url: t.url.clone(),
+                    active: t.id == self.active,
+                    audio,
+                }
+            })
+            .collect();
+        let mut me = partner::Partner {
+            name: self.settings.share_name.clone(),
+            updated: 0,
+            paused: self.settings.share_paused,
+            focused: self.window_focused,
+            tabs,
+            device: String::new(),
+            watching: self.live.as_ref().map(|l| l.device.clone()),
+            together: self.together.as_ref().map(|t| t.device.clone()),
+            media: self.together.as_ref().and_then(|t| t.mine),
+        };
+        let content = partner::serialize(&me);
+        let send = match &self.share_sent {
+            Some((sent, at)) => *sent != content || at.elapsed() >= Duration::from_secs(15),
+            None => true,
+        };
+        if send {
+            self.share_sent = Some((content, Instant::now()));
+        }
+        me.updated = partner::now();
+        let device = self.settings.share_device.clone();
+        self.share_busy = true;
+        let (tx, rx) = iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let me = send.then_some(&me);
+            let _ = tx.send(partner::exchange(&relay, &pairing, &device, me));
+        });
+        Task::perform(rx, |result| {
+            Message::ShareResult(result.unwrap_or_else(|_| Err("stopped".into())))
+        })
+    }
+
+    fn stop_live(&mut self) {
+        if self.live.take().is_some() {
+            self.share_sent = None;
+            self.uncover_page();
+        }
+    }
+
+    /// The names of the people watching our tab live right now.
+    fn watchers(&self) -> Vec<&str> {
+        let now = partner::now();
+        let me = self.settings.share_device.as_str();
+        self.partners
+            .iter()
+            .filter(|p| p.online(now) && p.watching.as_deref() == Some(me))
+            .map(|p| p.name.as_str())
+            .collect()
+    }
+
+    /// Keeps a watch together session going: joins one the other side
+    /// started, ends it when they leave, and follows their plays, pauses
+    /// and seeks.
+    fn sync_together(&mut self) {
+        let now = partner::now();
+        let me = self.settings.share_device.clone();
+        if self.together.is_none() && !self.settings.share_paused {
+            // They started watching our video with us: join with our tab.
+            if let Some(p) = self
+                .partners
+                .iter()
+                .find(|p| p.online(now) && p.together.as_deref() == Some(me.as_str()))
+            {
+                self.together = Some(Together {
+                    device: p.device.clone(),
+                    name: p.name.clone(),
+                    tab: self.active,
+                    started_here: false,
+                    mine: None,
+                    applied: 0,
+                    pending: None,
+                });
+                with_engine(self.active, |e| e.watch_media());
+            }
+        }
+        let Some(together) = &mut self.together else {
+            return;
+        };
+        let other = self.partners.iter().find(|p| p.device == together.device);
+        let left = match other {
+            None => true,
+            Some(p) => {
+                !p.online(now)
+                    || (!together.started_here && p.together.as_deref() != Some(me.as_str()))
+            }
+        };
+        if left {
+            self.together = None;
+            self.share_sent = None;
+            return;
+        }
+        if let Some(media) = other.and_then(|p| p.media)
+            && media.at > together.applied
+            && media.at > together.mine.map_or(0, |m| m.at)
+        {
+            together.pending = Some(media);
+        }
+        if let Some(media) = together.pending {
+            let time = media.position(partner::now_ms());
+            with_engine(together.tab, |e| e.apply_media(media.paused, time));
+        }
+    }
+
+    /// A play, pause, seek or state report from a page's video.
+    fn media_report(&mut self, id: TabId, report: &str) -> Task<Message> {
+        let Some(together) = &mut self.together else {
+            return Task::none();
+        };
+        if together.tab != id {
+            return Task::none();
+        }
+        let mut parts = report.split(' ');
+        let kind = parts.next().unwrap_or("");
+        let paused = parts.next() == Some("1");
+        let Some(time) = parts.next().and_then(|t| t.parse::<f64>().ok()) else {
+            return Task::none();
+        };
+        if kind == "applied" {
+            if let Some(pending) = together.pending.take() {
+                together.applied = pending.at;
+            }
+            return Task::none();
+        }
+        // Until we have caught up with them, our own video starting up
+        // (autoplay from 0:00) isn't something for them to follow.
+        if together.started_here && together.applied == 0 {
+            return Task::none();
+        }
+        together.mine = Some(partner::Media {
+            paused,
+            time,
+            at: partner::now_ms(),
+        });
+        self.share()
+    }
+
+    /// Live view: fetches their picture, or takes and sends ours while
+    /// someone watches.
+    fn frame_tick(&mut self) -> Task<Message> {
+        let Some((relay, pairing)) = self.sharing() else {
+            return Task::none();
+        };
+        let mut tasks = Vec::new();
+        if let Some(live) = &mut self.live
+            && !live.busy
+        {
+            live.busy = true;
+            let device = live.device.clone();
+            let (relay, pairing) = (relay.clone(), pairing.clone());
+            let (tx, rx) = iced::futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(partner::fetch_frame(&relay, &pairing, &device));
+            });
+            tasks.push(Task::perform(rx, |r| {
+                Message::FrameFetched(r.unwrap_or_else(|_| Err("stopped".into())))
+            }));
+        }
+        if !self.frame_busy && !self.settings.share_paused && !self.watchers().is_empty() {
+            let private = self.active_tab().is_none_or(|t| t.private);
+            if private {
+                // Tell them it's private instead of showing anything.
+                tasks.push(self.send_frame(Vec::new()));
+            } else {
+                let mut started = false;
+                with_engine(self.active, |e| started = e.capture_frame());
+                self.frame_busy = started;
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    /// Shrinks and sends a live view picture of the active tab.
+    fn send_frame(&mut self, png: Vec<u8>) -> Task<Message> {
+        let Some((relay, pairing)) = self.sharing() else {
+            self.frame_busy = false;
+            return Task::none();
+        };
+        let (title, url) = match self.active_tab() {
+            Some(t) if !t.private && !png.is_empty() => (t.label().to_string(), t.url.clone()),
+            _ => (String::new(), String::new()),
+        };
+        self.frame_busy = true;
+        let device = self.settings.share_device.clone();
+        let (tx, rx) = iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let jpeg = if png.is_empty() {
+                Vec::new()
+            } else {
+                match partner::shrink(&png) {
+                    Some(jpeg) => jpeg,
+                    None => {
+                        let _ = tx.send(Err("could not read the picture".to_string()));
+                        return;
+                    }
+                }
+            };
+            let frame = partner::Frame { title, url, jpeg };
+            let _ = tx.send(partner::send_frame(&relay, &pairing, &device, &frame));
+        });
+        Task::perform(rx, |r| {
+            Message::FrameSent(r.unwrap_or_else(|_| Err("stopped".into())))
+        })
+    }
+
+    fn save_session(&self) {
+        let tabs: Vec<session::SavedTab> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.url.is_empty() && t.url != "about:blank")
+            .map(|t| session::SavedTab {
+                url: t.url.clone(),
+                title: t.title.clone(),
+                pinned: t.pinned,
+                active: t.id == self.active,
+                private: t.private,
+            })
+            .collect();
+        session::save(&tabs);
+    }
+
+    fn apply_settings(&self) {
+        rbz_engine::set_search_url(self.settings.search.url());
+        rbz_engine::blocker::set_enabled(self.settings.block_ads);
+    }
+
+    fn save_settings(&self) {
+        self.apply_settings();
+        self.settings.save();
+    }
+
+    fn close_find(&mut self) {
+        if self.find.take().is_some() {
+            with_engine(self.active, |e| e.find("", false, true));
+        }
+    }
+
+    fn remember_closed(&mut self, url: String) {
+        if url.is_empty() || url == "about:blank" {
+            return;
+        }
+        self.closed.push(url);
+        if self.closed.len() > 25 {
+            self.closed.remove(0);
+        }
+    }
+
+    /// Applies the remembered zoom for the page a tab shows.
+    fn apply_zoom(&self, id: TabId, url: &str) {
+        let level = self.zoom.level(site(url));
+        with_engine(id, |e| e.set_zoom(level));
+    }
+
+    fn clear_tabs(&mut self) -> Task<Message> {
+        self.menu = None;
+        let active_cleared = self.tabs.iter().any(|t| t.id == self.active && !t.pinned);
+        let cleared: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.pinned)
+            .map(|t| t.id)
+            .collect();
+        ENGINES.with_borrow_mut(|engines| {
+            for id in &cleared {
+                engines.remove(id);
+            }
+        });
+        let urls: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.pinned)
+            .map(|t| t.url.clone())
+            .collect();
+        for url in urls {
+            self.remember_closed(url);
+        }
+        self.tabs.retain(|t| t.pinned);
+        self.save_session();
+        match self.tabs.first().map(|t| t.id) {
+            None => self.open_tab(self.settings.home.clone()),
+            Some(first) if active_cleared => self.activate(first),
+            Some(_) => Task::none(),
+        }
+    }
+
+    fn close_tab(&mut self, id: TabId) -> Task<Message> {
+        let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
+            return Task::none();
+        };
+        if self.tabs[index].pinned {
+            // Pinned tabs stay; closing one only unloads it.
+            return self.unload_tab(id);
+        }
+        let tab = self.tabs.remove(index);
+        if self.together.as_ref().is_some_and(|t| t.tab == id) {
+            self.together = None;
+            self.share_sent = None;
+        }
+        self.remember_closed(tab.url);
+        ENGINES.with_borrow_mut(|engines| engines.remove(&id));
+        self.save_session();
+
+        if self.tabs.is_empty() {
+            return self.open_tab(self.settings.home.clone());
+        }
+        if id == self.active {
+            let next = self.tabs[index.min(self.tabs.len() - 1)].id;
+            return self.activate(next);
+        }
+        Task::none()
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
+        if std::env::var_os("RBZ_DEBUG").is_some()
+            && !matches!(
+                message,
+                Message::Favicon(..)
+                    | Message::PumpPlatform
+                    | Message::ToolbarFrame
+                    | Message::ShareTick
+                    | Message::ShareResult(..)
+                    | Message::FrameTick
+                    | Message::FrameFetched(..)
+                    | Message::Engine(_, EngineEvent::Frame(_))
+            )
+        {
+            eprintln!("rbz: {} message {message:?}", debug_ms());
+        }
+        let task = self.handle(message);
+        self.sync_toolbar();
+        let icons = self.request_favicons();
+        Task::batch([task, icons])
+    }
+
+    /// Starts fetching icons for sites that tabs show and that have none yet.
+    fn request_favicons(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        let urls: Vec<String> = self
+            .tabs
+            .iter()
+            .map(|t| t.url.clone())
+            .chain(
+                self.partners
+                    .iter()
+                    .flat_map(|p| p.tabs.iter().map(|t| t.url.clone())),
+            )
+            .collect();
+        for url in &urls {
+            let site = site(url);
+            if site.is_empty() || !self.favicon_requested.insert(site.to_string()) {
+                continue;
+            }
+            let site = site.to_string();
+            tasks.push(Task::perform(
+                {
+                    let site = site.clone();
+                    // Fetching runs curl, so keep it off the UI thread.
+                    let (tx, rx) = iced::futures::channel::oneshot::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(favicon::get(&site));
+                    });
+                    async move { rx.await.ok().flatten() }
+                },
+                move |bytes| Message::Favicon(site.clone(), bytes),
+            ));
+        }
+        Task::batch(tasks)
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::WindowReady(None) => {
                 self.error = Some("no window to attach the webview to".into());
             }
             Message::WindowReady(Some(id)) => {
-                eprintln!("rbz: window ready, creating webview");
                 self.window = Some(id);
-                let url = self.address.clone();
-                let bounds = self.page_bounds();
-                return window::run(id, move |window| {
-                    let tx = event_channel().tx.clone();
-                    let engine = WryEngine::new(&Parent(window), &url, bounds, move |event| {
-                        let _ = tx.unbounded_send(event);
-                    })?;
-                    ENGINE.set(Some(engine));
-                    Ok(())
-                })
-                .map(Message::EngineCreated);
+                let page = self.activate(self.active);
+                // The toolbar is made after the first page, so it is above it.
+                return page.chain(self.create_toolbar());
             }
-            Message::EngineCreated(result) => {
-                match &result {
-                    Ok(()) => eprintln!("rbz: webview created"),
-                    Err(err) => eprintln!("rbz: webview failed: {err}"),
+            Message::ToolbarCreated(Ok(())) => self.place_toolbar(),
+            Message::ToolbarCreated(Err(err)) => {
+                eprintln!("rbz: toolbar failed: {err}");
+            }
+            Message::ToolbarFrame => {}
+            Message::Engine(TOOLBAR_ID, event) => {
+                return match event {
+                    EngineEvent::Ui(command) => self.toolbar_command(&command),
+                    EngineEvent::Shortcut(name) => match named_shortcut(&name) {
+                        Some(message) => self.handle(message),
+                        None => Task::none(),
+                    },
+                    _ => Task::none(),
+                };
+            }
+            Message::WebviewCreated(id, result) => match result {
+                Ok(()) => {
+                    if let Some(url) = self.tabs.iter().find(|t| t.id == id).map(|t| t.url.clone())
+                    {
+                        self.apply_zoom(id, &url);
+                    }
+                    if !self.tabs.iter().any(|t| t.id == id) {
+                        // Closed while its webview was being created.
+                        ENGINES.with_borrow_mut(|engines| engines.remove(&id));
+                    } else if id != self.active {
+                        with_engine(id, |e| e.set_visible(false));
+                    } else {
+                        // Re-apply bounds: some platforms ignore the initial ones
+                        // for the second and later child webviews.
+                        let bounds = self.page_bounds();
+                        with_engine(id, |e| e.set_bounds(bounds));
+                    }
+                    // New webviews go on top; keep the toolbar above them.
+                    with_toolbar(|t| t.bring_to_front());
+                    self.unload_old_tabs();
+                    self.error = None;
                 }
-                self.error = result.err();
-            }
+                Err(err) => {
+                    eprintln!("rbz: webview failed: {err}");
+                    self.error = Some(err);
+                }
+            },
             Message::Resized(id, size) => {
                 if Some(id) == self.window {
                     self.size = size;
                     let bounds = self.page_bounds();
-                    with_engine(|e| e.set_bounds(bounds));
+                    with_engine(self.active, |e| e.set_bounds(bounds));
+                    self.place_toolbar();
                 }
             }
-            Message::AddressChanged(value) => self.address = value,
-            Message::Go => {
-                let url = normalize_input(&self.address);
-                self.address = url.clone();
-                with_engine(|e| {
-                    e.navigate(&url);
-                    e.focus();
-                });
+            Message::AddressChanged(value) => {
+                let editing = self.editing.get_or_insert_with(omnibox::Omnibox::default);
+                if let Some((start, end)) = editing.input(value, &self.history) {
+                    return iced::widget::operation::select_range(ADDRESS_ID, start, end);
+                }
             }
-            // A click on the toolbar must pull keyboard focus back from the
+            Message::Go => {
+                let url = match self.editing.take() {
+                    Some(editing) => editing.target(),
+                    None => normalize_input(&self.address),
+                };
+                return self.navigate(url);
+            }
+            Message::CommandChanged(value) => {
+                if let Some(command) = &mut self.command
+                    && let Some((start, end)) = command.input(value, &self.history)
+                {
+                    return iced::widget::operation::select_range(COMMAND_ID, start, end);
+                }
+            }
+            Message::CommandSubmit => {
+                if let Some(command) = &self.command {
+                    let url = command.target();
+                    self.command = None;
+                    self.snapshot = None;
+                    return self.open_tab(url);
+                }
+            }
+            Message::CloseCommand => {
+                if self.command.take().is_some() {
+                    self.uncover_page();
+                }
+            }
+            Message::MoveSelection(step) => {
+                if let Some(command) = &mut self.command {
+                    command.move_selection(step);
+                } else if let Some(editing) = &mut self.editing {
+                    editing.move_selection(step);
+                }
+            }
+            Message::OpenSuggestion { url, new_tab } => {
+                if new_tab {
+                    self.command = None;
+                    self.snapshot = None;
+                    return self.open_tab(url);
+                }
+                self.editing = None;
+                return self.navigate(url);
+            }
+            Message::Noop => {}
+            Message::Back => with_engine(self.active, |e| e.back()),
+            Message::Forward => with_engine(self.active, |e| e.forward()),
+            Message::Reload => with_engine(self.active, |e| e.reload()),
+            Message::NewTab => {
+                // Zen-style: a search bar in the middle of the window. The
+                // page is hidden meanwhile, because the native webview would
+                // otherwise cover the bar.
+                self.menu = None;
+                self.editing = None;
+                if self.command.is_some() {
+                    return iced::widget::operation::focus(COMMAND_ID);
+                }
+                self.close_overlay();
+                self.command = Some(omnibox::Omnibox::new(&self.history));
+                self.cover_page();
+                return iced::widget::operation::focus(COMMAND_ID);
+            }
+            Message::SelectTab(id) => {
+                self.menu = None;
+                if id != self.active {
+                    self.close_find();
+                }
+                self.editing = None;
+                return self.activate(id);
+            }
+            Message::TabButton(id) => {
+                let pinned = self.tabs.iter().any(|t| t.id == id && t.pinned);
+                return if pinned {
+                    self.unload_tab(id)
+                } else {
+                    self.close_tab(id)
+                };
+            }
+            Message::UnloadTab(id) => {
+                self.menu = None;
+                return self.unload_tab(id);
+            }
+            Message::TogglePin(id) => {
+                self.menu = None;
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.pinned = !tab.pinned;
+                }
+                // Keep pinned tabs together at the top, in pin order.
+                self.tabs.sort_by_key(|t| !t.pinned);
+                self.save_session();
+            }
+            Message::ReloadTab(id) => {
+                self.menu = None;
+                if Self::is_loaded(id) {
+                    with_engine(id, |e| e.reload());
+                } else {
+                    return self.activate(id);
+                }
+            }
+            Message::OpenMenu(id) => {
+                self.menu = if self.menu == Some(id) {
+                    None
+                } else {
+                    Some(id)
+                };
+            }
+            Message::CloseMenu => {
+                if self.command.is_some() {
+                    return self.update(Message::CloseCommand);
+                }
+                if self.overlay.is_some() {
+                    self.close_overlay();
+                    return Task::none();
+                }
+                if self.find.is_some() {
+                    self.close_find();
+                    return Task::none();
+                }
+                self.menu = None;
+                self.show_history = false;
+                self.show_settings = false;
+                self.editing = None;
+            }
+            Message::ToggleHistory => {
+                self.close_overlay();
+                if self.hide_sidebar {
+                    self.hide_sidebar = false;
+                    self.relayout();
+                }
+                self.menu = None;
+                self.show_settings = false;
+                self.show_history = !self.show_history;
+                self.history_query.clear();
+            }
+            Message::HistoryQuery(query) => self.history_query = query,
+            Message::OpenFromHistory(url) => {
+                self.show_history = false;
+                self.editing = None;
+                return self.navigate(url);
+            }
+            Message::ClearHistory => self.history.clear(),
+            Message::CloseTab(id) => {
+                self.menu = None;
+                return self.close_tab(id);
+            }
+            Message::CloseActiveTab => return self.close_tab(self.active),
+            Message::FocusAddress => {
+                with_engine(self.active, |e| e.focus_parent());
+                self.start_editing();
+                return Task::batch([
+                    iced::widget::operation::focus(ADDRESS_ID),
+                    iced::widget::operation::select_all(ADDRESS_ID),
+                ]);
+            }
+            // A click on the chrome must pull keyboard focus back from the
             // page; otherwise typing keeps going to the webview (Windows).
-            Message::ChromeClicked => with_engine(|e| e.focus_parent()),
-            Message::Back => with_engine(|e| e.back()),
-            Message::Forward => with_engine(|e| e.forward()),
-            Message::Reload => with_engine(|e| e.reload()),
-            Message::Engine(event) => self.apply(event),
+            Message::ChromeClicked => {
+                with_engine(self.active, |e| e.focus_parent());
+                if self.command.is_none() {
+                    return iced::widget::operation::is_focused(ADDRESS_ID)
+                        .map(Message::AddressFocused);
+                }
+            }
+            Message::AddressFocused(true) => {
+                // Like other browsers: the first click selects the whole
+                // address, so typing replaces it and autofill can kick in.
+                if self.editing.is_none() {
+                    self.start_editing();
+                    return iced::widget::operation::select_all(ADDRESS_ID);
+                }
+            }
+            Message::AddressFocused(false) => self.editing = None,
+            Message::Favicon(site, bytes) => {
+                if let Some(bytes) = bytes {
+                    self.favicons
+                        .insert(site, iced::widget::image::Handle::from_bytes(bytes));
+                }
+            }
+            Message::HoverPin(id) => self.hovered_pin = id,
+            Message::ClearTabs => return self.clear_tabs(),
+            Message::Zoom(step) => {
+                let url = self.active_tab().map(|t| t.url.clone()).unwrap_or_default();
+                let site = site(&url).to_string();
+                let level = self.zoom.apply(&site, step);
+                // Like other browsers, zoom applies to every tab on the site.
+                for tab in &self.tabs {
+                    if tab.id == self.active || (!site.is_empty() && self::site(&tab.url) == site) {
+                        with_engine(tab.id, |e| e.set_zoom(level));
+                    }
+                }
+            }
+            Message::ToggleSettings => {
+                self.close_overlay();
+                if self.hide_sidebar {
+                    self.hide_sidebar = false;
+                    self.relayout();
+                }
+                self.menu = None;
+                self.show_history = false;
+                self.show_settings = !self.show_settings;
+                self.import = None;
+            }
+            Message::Import(msg) => return self.import_update(msg),
+            Message::SetSearch(engine) => {
+                self.settings.search = engine;
+                self.save_settings();
+            }
+            Message::HomeChanged(home) => {
+                self.settings.home = home;
+                self.save_settings();
+            }
+            Message::SetBlockAds(on) => {
+                self.settings.block_ads = on;
+                self.save_settings();
+            }
+            Message::SetPauseVideo(on) => {
+                self.settings.pause_background_video = on;
+                self.save_settings();
+            }
+            Message::ResetAllZoom => {
+                self.zoom.reset_all();
+                for tab in &self.tabs {
+                    with_engine(tab.id, |e| e.set_zoom(1.0));
+                }
+            }
+            Message::ShareTick => return self.share(),
+            Message::ShareResult(result) => {
+                self.share_busy = false;
+                match result {
+                    Ok(partners) => {
+                        self.partners = partners;
+                        self.share_error = None;
+                        self.sync_together();
+                    }
+                    Err(err) => {
+                        // Send everything again once the relay is back.
+                        self.share_sent = None;
+                        self.share_error = Some(err);
+                    }
+                }
+            }
+            Message::SetShareRelay(url) => {
+                self.settings.share_relay = url;
+                self.share_changed();
+            }
+            Message::SetShareCode(code) => {
+                self.settings.share_code = code.trim().to_string();
+                self.share_changed();
+            }
+            Message::SetShareName(name) => {
+                self.settings.share_name = name.replace(['\t', '\n', '\r'], "");
+                self.share_sent = None;
+                self.save_settings();
+            }
+            Message::NewShareCode => {
+                self.settings.share_code = partner::new_code();
+                self.share_changed();
+            }
+            Message::CopyShareCode => {
+                return iced::clipboard::write(self.settings.share_code.clone());
+            }
+            Message::ToggleSharePause => {
+                self.settings.share_paused = !self.settings.share_paused;
+                self.share_sent = None;
+                self.save_settings();
+                return self.share();
+            }
+            Message::TogglePrivate(id) => {
+                if let Some(tab) = self.tab_mut(id) {
+                    tab.private = !tab.private;
+                }
+                self.menu = None;
+                self.save_session();
+            }
+            Message::PartnerTab(device, url) => {
+                let Some(name) = self
+                    .partners
+                    .iter()
+                    .find(|p| p.device == device)
+                    .map(|p| p.name.clone())
+                else {
+                    return Task::none();
+                };
+                self.stop_live();
+                if partner::is_video(&url) {
+                    let task = self.open_tab(url);
+                    self.together = Some(Together {
+                        device,
+                        name,
+                        tab: self.active,
+                        started_here: true,
+                        mine: None,
+                        applied: 0,
+                        pending: None,
+                    });
+                    self.share_sent = None;
+                    return Task::batch([task, self.share()]);
+                }
+                self.live = Some(LiveView {
+                    device,
+                    name,
+                    title: String::new(),
+                    url,
+                    picture: None,
+                    private: false,
+                    busy: false,
+                });
+                // Their picture takes the page's place.
+                self.snapshot = None;
+                with_engine(self.active, |e| {
+                    e.focus_parent();
+                    e.set_visible(false);
+                });
+                self.share_sent = None;
+                return self.share();
+            }
+            Message::StopTogether => {
+                self.together = None;
+                self.share_sent = None;
+                return self.share();
+            }
+            Message::StopLive => {
+                self.stop_live();
+                return self.share();
+            }
+            Message::OpenLivePage => {
+                let url = self.live.as_ref().map(|l| l.url.clone());
+                self.stop_live();
+                if let Some(url) = url.filter(|u| !u.is_empty()) {
+                    return self.open_tab(url);
+                }
+            }
+            Message::FrameTick => return self.frame_tick(),
+            Message::FrameSent(result) => {
+                self.frame_busy = false;
+                if let Err(err) = result {
+                    eprintln!("rbz: live view picture not sent: {err}");
+                }
+            }
+            Message::FrameFetched(result) => {
+                if let Some(live) = &mut self.live {
+                    live.busy = false;
+                    if let Ok(Some(frame)) = result {
+                        live.private = frame.jpeg.is_empty();
+                        if !live.private {
+                            live.picture =
+                                Some(iced::widget::image::Handle::from_bytes(frame.jpeg));
+                        }
+                        live.title = frame.title;
+                        live.url = frame.url;
+                    }
+                }
+            }
+            Message::WindowFocus(focused) => self.window_focused = focused,
+            Message::CopyLink => {
+                let url = self.active_tab().map(|t| t.url.clone()).unwrap_or_default();
+                self.copied = true;
+                let (tx, rx) = iced::futures::channel::oneshot::channel::<()>();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    let _ = tx.send(());
+                });
+                return Task::batch([
+                    iced::clipboard::write(url),
+                    Task::perform(rx, |_| Message::CopiedDone),
+                ]);
+            }
+            Message::CopiedDone => self.copied = false,
+            Message::WindowDrag => {
+                if let Some(id) = self.window {
+                    return window::drag(id);
+                }
+            }
+            Message::WindowMinimize => {
+                if let Some(id) = self.window {
+                    return window::minimize(id, true);
+                }
+            }
+            Message::WindowMaximize => {
+                if let Some(id) = self.window {
+                    return window::toggle_maximize(id);
+                }
+            }
+            Message::WindowClose => {
+                self.close_overlay();
+                if let Some(id) = self.window {
+                    return window::close(id);
+                }
+            }
+            Message::ToolbarHover(hover) => {
+                if hover && !self.toolbar_hover {
+                    self.hover_since = Some(Instant::now());
+                }
+                self.toolbar_hover = hover;
+            }
+            Message::ToggleSidebar => {
+                self.close_overlay();
+                self.hide_sidebar = !self.hide_sidebar;
+                self.relayout();
+            }
+            Message::OpenOverlay(overlay) => {
+                if self.overlay == Some(overlay) {
+                    self.close_overlay();
+                } else {
+                    self.menu = None;
+                    let was_covered = self.page_covered();
+                    self.overlay = Some(overlay);
+                    self.relayout();
+                    if self.page_covered() && !was_covered {
+                        self.cover_page();
+                    } else if !self.page_covered() && was_covered {
+                        self.uncover_page();
+                    }
+                }
+            }
+            Message::CloseOverlay => self.close_overlay(),
+            Message::ToggleBookmark => {
+                self.close_overlay();
+                if let Some(tab) = self.active_tab() {
+                    let (url, title) = (tab.url.clone(), tab.title.clone());
+                    self.bookmarks.toggle(&url, &title);
+                }
+            }
+            Message::OpenBookmark(url) => {
+                self.close_overlay();
+                self.editing = None;
+                return self.navigate(url);
+            }
+            Message::RemoveBookmark(url) => self.bookmarks.remove(&url),
+            Message::SetCompactToolbar(on) => {
+                self.settings.compact_toolbar = on;
+                self.save_settings();
+                self.relayout();
+            }
+            Message::WindowResize(direction) => {
+                if let Some(id) = self.window {
+                    return window::drag_resize(id, direction);
+                }
+            }
+            Message::OpenFind => {
+                self.close_overlay();
+                with_engine(self.active, |e| e.focus_parent());
+                self.find.get_or_insert_with(FindBar::default);
+                return Task::batch([
+                    iced::widget::operation::focus(FIND_ID),
+                    iced::widget::operation::select_all(FIND_ID),
+                ]);
+            }
+            Message::FindChanged(query) => {
+                if let Some(find) = &mut self.find {
+                    with_engine(self.active, |e| e.find(&query, false, true));
+                    find.query = query;
+                    find.index = 1;
+                }
+            }
+            Message::FindNext(backwards) => {
+                if let Some(find) = &mut self.find
+                    && !find.query.is_empty()
+                {
+                    with_engine(self.active, |e| e.find(&find.query, backwards, false));
+                    if find.count > 0 {
+                        find.index = if backwards {
+                            (find.index as i64 - 2).rem_euclid(find.count as i64) as u32 + 1
+                        } else {
+                            find.index % find.count + 1
+                        };
+                    }
+                }
+            }
+            Message::CloseFind => self.close_find(),
+            Message::ReopenClosed => {
+                self.close_overlay();
+                if let Some(url) = self.closed.pop() {
+                    return self.open_tab(url);
+                }
+            }
+            Message::CycleTab(step) => {
+                let count = self.tabs.len() as i32;
+                if count > 1
+                    && let Some(index) = self.tabs.iter().position(|t| t.id == self.active)
+                {
+                    let next = (index as i32 + step).rem_euclid(count) as usize;
+                    let id = self.tabs[next].id;
+                    return self.handle(Message::SelectTab(id));
+                }
+            }
+            Message::SelectIndex(n) => {
+                let tab = if n >= 9 {
+                    self.tabs.last()
+                } else {
+                    self.tabs.get(n.saturating_sub(1))
+                };
+                if let Some(id) = tab.map(|t| t.id) {
+                    return self.handle(Message::SelectTab(id));
+                }
+            }
+            Message::Engine(id, event) => return self.apply(id, event),
             Message::PumpPlatform => rbz_engine::pump_platform(),
         }
         Task::none()
     }
 
-    fn apply(&mut self, event: EngineEvent) {
-        eprintln!("rbz: {event:?}");
-        match event {
-            EngineEvent::LoadStarted(url) => {
-                self.loading = true;
-                self.address = url;
-            }
-            EngineEvent::LoadFinished(url) => {
-                self.loading = false;
-                self.address = url;
-            }
-            EngineEvent::TitleChanged(title) => self.title = title,
+    /// Starts editing the address bar, showing frequent pages to pick from.
+    fn start_editing(&mut self) {
+        let mut editing = omnibox::Omnibox::new(&self.history);
+        editing.value = self.address.clone();
+        self.editing = Some(editing);
+    }
+
+    /// Loads `url` in the active tab.
+    fn navigate(&mut self, url: String) -> Task<Message> {
+        self.address = url.clone();
+        if let Some(tab) = self.tab_mut(self.active) {
+            tab.url = url.clone();
         }
+        if !Self::is_loaded(self.active) {
+            return self.activate(self.active);
+        }
+        with_engine(self.active, |e| {
+            e.navigate(&url);
+            e.focus();
+        });
+        Task::none()
+    }
+
+    fn apply(&mut self, id: TabId, event: EngineEvent) -> Task<Message> {
+        if let EngineEvent::LoadStarted(url)
+        | EngineEvent::LoadFinished(url)
+        | EngineEvent::UrlChanged(url) = &event
+        {
+            self.apply_zoom(id, url);
+        }
+        if matches!(
+            event,
+            EngineEvent::LoadFinished(_) | EngineEvent::UrlChanged(_)
+        ) && self.together.as_ref().is_some_and(|t| t.tab == id)
+        {
+            with_engine(id, |e| e.watch_media());
+        }
+        let active = id == self.active;
+        let loading = matches!(event, EngineEvent::LoadStarted(_));
+        let Some(tab) = self.tab_mut(id) else {
+            return Task::none();
+        };
+        // Record history before the tab is updated (it borrows `self`).
+        let (visit, title_for) = match &event {
+            EngineEvent::LoadFinished(url) => (Some((url.clone(), tab.title.clone())), None),
+            EngineEvent::TitleChanged(title) => (None, Some((tab.url.clone(), title.clone()))),
+            _ => (None, None),
+        };
+        match event {
+            EngineEvent::LoadStarted(url) | EngineEvent::LoadFinished(url) => {
+                if loading && url != tab.url {
+                    // A new page: drop the old title so history and the tab
+                    // never pair the new URL with the previous page's title.
+                    tab.title.clear();
+                }
+                tab.loading = loading;
+                tab.url = url.clone();
+                // A blank new tab keeps an empty address bar to type into.
+                if active && url != "about:blank" {
+                    self.address = url;
+                }
+                if !loading {
+                    self.save_session();
+                }
+            }
+            EngineEvent::TitleChanged(title) => {
+                tab.title = title;
+                self.save_session();
+            }
+            EngineEvent::NewWindowRequested(url) => return self.open_tab(url),
+            EngineEvent::UrlChanged(url) => {
+                tab.url = url.clone();
+                if active && self.editing.is_none() {
+                    self.address = url.clone();
+                }
+                self.save_session();
+                let title = self
+                    .tab_mut(id)
+                    .map(|t| t.title.clone())
+                    .unwrap_or_default();
+                self.history.record_visit(&url, &title);
+                return Task::none();
+            }
+            EngineEvent::FindResult(count) => {
+                if active && let Some(find) = &mut self.find {
+                    find.count = count;
+                    if count == 0 {
+                        find.index = 0;
+                    } else if find.index == 0 || find.index > count {
+                        find.index = 1;
+                    }
+                }
+                return Task::none();
+            }
+            EngineEvent::Snapshot(png) => {
+                if active && self.page_covered() {
+                    if !png.is_empty() {
+                        self.snapshot = Some(iced::widget::image::Handle::from_bytes(png));
+                    }
+                    with_engine(id, |e| e.set_visible(false));
+                }
+                return Task::none();
+            }
+            EngineEvent::Shortcut(name) => {
+                return match named_shortcut(&name) {
+                    Some(message) => self.handle(message),
+                    None => Task::none(),
+                };
+            }
+            EngineEvent::Ui(_) => {}
+            EngineEvent::Frame(png) => return self.send_frame(png),
+            EngineEvent::Media(report) => return self.media_report(id, &report),
+        }
+        if let Some((url, title)) = visit {
+            self.history.record_visit(&url, &title);
+        }
+        if let Some((url, title)) = title_for {
+            self.history.record_title(&url, &title);
+        }
+        Task::none()
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let toolbar = row![
-            nav_button("\u{2190}", Message::Back),
-            nav_button("\u{2192}", Message::Forward),
-            nav_button(
-                if self.loading { "\u{2715}" } else { "\u{21BB}" },
-                Message::Reload
+        let level = self
+            .active_tab()
+            .map_or(1.0, |t| self.zoom.level(site(&t.url)));
+        let zoomed = (level - 1.0).abs() > 0.001;
+        let shown = self.editing.as_ref().map_or(&self.address, |e| &e.value);
+        // Room on the right for the zoom level and the copy link button.
+        let right_room = if zoomed { 104.0 } else { 62.0 };
+        let address_input = text_input(
+            &format!("Search {} or type a URL", self.settings.search.name()),
+            shown,
+        )
+        .id(ADDRESS_ID)
+        .on_input(Message::AddressChanged)
+        .on_submit(Message::Go)
+        .padding(iced::Padding {
+            top: 7.0,
+            right: right_room,
+            bottom: 7.0,
+            left: 10.0,
+        })
+        .size(13)
+        .style(address_style);
+        let mut extras = row![]
+            .spacing(2)
+            .align_y(iced::Alignment::Center)
+            .padding([0, 4]);
+        if zoomed {
+            // Shows the zoom when it isn't 100%; click to reset.
+            extras = extras.push(
+                button(text(zoom::percent(level)).size(11))
+                    .padding([3, 6])
+                    .on_press(Message::Zoom(zoom::Step::Reset))
+                    .style(|_, status| tab_style(true, status)),
+            );
+        }
+        let current = self.active_tab().map(|t| t.url.as_str()).unwrap_or("");
+        let marked = self.bookmarks.contains(current);
+        extras = extras.push(
+            button(
+                iced::widget::svg(icons::star(marked))
+                    .width(14)
+                    .height(14)
+                    .style(move |_, _| iced::widget::svg::Style {
+                        color: Some(if marked { ACCENT } else { DIM_TEXT }),
+                    }),
+            )
+            .padding(5)
+            .on_press(Message::ToggleBookmark)
+            .style(|_, status| flat_style(status)),
+        );
+        extras = extras.push(
+            button(
+                iced::widget::svg(if self.copied {
+                    icons::check()
+                } else {
+                    icons::link()
+                })
+                .width(14)
+                .height(14)
+                .style(|_, _| iced::widget::svg::Style {
+                    color: Some(DIM_TEXT),
+                }),
+            )
+            .padding(5)
+            .on_press(Message::CopyLink)
+            .style(|_, status| flat_style(status)),
+        );
+        let address = stack![
+            address_input,
+            container(extras)
+                .align_right(Length::Fill)
+                .center_y(Length::Fill)
+        ]
+        .height(Length::Shrink);
+
+        // Pinned tabs: a grid of site tiles, like Zen's essentials.
+        let mut tabs = column![].spacing(2);
+        let pinned: Vec<&Tab> = self.tabs.iter().filter(|t| t.pinned).collect();
+        if !pinned.is_empty() {
+            let mut grid = column![].spacing(6);
+            for chunk in pinned.chunks(PIN_COLUMNS) {
+                let mut line = row![].spacing(6);
+                for tab in chunk {
+                    line = line.push(self.pin_tile(tab));
+                }
+                for _ in chunk.len()..PIN_COLUMNS {
+                    line = line.push(iced::widget::space::horizontal());
+                }
+                grid = grid.push(line);
+            }
+            tabs = tabs.push(container(grid).padding([4, 0]));
+            if let Some(tab) = pinned.iter().find(|t| self.menu == Some(t.id)) {
+                tabs = tabs.push(self.tab_menu(tab));
+            }
+        }
+
+        // A divider with Clear (closes the unpinned tabs), then New Tab.
+        let has_unpinned = self.tabs.iter().any(|t| !t.pinned);
+        let divider = container(text(""))
+            .height(1)
+            .width(Length::Fill)
+            .style(|_| container::background(FIELD_BG));
+        let mut separator = row![divider].spacing(6).align_y(iced::Alignment::Center);
+        if has_unpinned {
+            separator = separator.push(
+                button(text("Clear").size(11).color(DIM_TEXT))
+                    .padding([2, 6])
+                    .on_press(Message::ClearTabs)
+                    .style(|_, status| flat_style(status)),
+            );
+        }
+        tabs = tabs.push(container(separator).padding([4, 4]));
+        tabs = tabs.push(
+            button(
+                row![
+                    container(text("+").size(16).color(DIM_TEXT))
+                        .width(16)
+                        .center_x(16),
+                    text("New Tab").size(13).color(DIM_TEXT)
+                ]
+                .spacing(10)
+                .align_y(iced::Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([6, 10])
+            .on_press(Message::NewTab)
+            .style(|_, status| tab_style(false, status)),
+        );
+        for tab in self.tabs.iter().filter(|t| !t.pinned) {
+            tabs = tabs.push(self.tab_row(tab));
+            if self.menu == Some(tab.id) {
+                tabs = tabs.push(self.tab_menu(tab));
+            }
+        }
+        if self.sharing().is_some() {
+            tabs = tabs.push(self.partner_view());
+        }
+
+        let list: Element<'_, Message> = if let Some(panel) = &self.import {
+            self.import_view(panel)
+        } else if self.show_settings {
+            self.settings_view()
+        } else if self.show_history {
+            self.history_view()
+        } else {
+            scrollable(tabs).height(Length::Fill).into()
+        };
+        let mut top = column![address].spacing(4);
+        if let Some(find) = &self.find {
+            let input = text_input("Find in page", &find.query)
+                .id(FIND_ID)
+                .on_input(Message::FindChanged)
+                .on_submit(Message::FindNext(false))
+                .padding([6, 10])
+                .size(13)
+                .style(address_style);
+            let status = if find.query.is_empty() {
+                String::new()
+            } else {
+                format!("{}/{}", find.index, find.count)
+            };
+            let small = |label, message| {
+                button(text(label).size(12).center())
+                    .width(22)
+                    .height(26)
+                    .padding(0)
+                    .on_press(message)
+                    .style(|_, status| flat_style(status))
+            };
+            top = top.push(
+                row![
+                    input,
+                    text(status).size(11).color(DIM_TEXT),
+                    small("\u{2191}", Message::FindNext(true)),
+                    small("\u{2193}", Message::FindNext(false)),
+                    small("\u{2715}", Message::CloseFind),
+                ]
+                .spacing(2)
+                .align_y(iced::Alignment::Center),
+            );
+        }
+        if let Some(editing) = &self.editing
+            && !editing.suggestions.is_empty()
+        {
+            top = top.push(suggestion_list(editing, false, 12));
+        }
+        let mut bottom = row![
+            toggle_svg_button(icons::history(), Message::ToggleHistory, self.show_history),
+            toggle_svg_button(
+                icons::settings(),
+                Message::ToggleSettings,
+                self.show_settings
             ),
-            text_input("Search Google or type a URL", &self.address)
-                .on_input(Message::AddressChanged)
-                .on_submit(Message::Go)
-                .padding([6, 12])
-                .size(14)
+        ]
+        .spacing(2)
+        .align_y(iced::Alignment::Center);
+        if self.sharing().is_some() {
+            // Always visible while sharing is set up; click to pause.
+            let paused = self.settings.share_paused;
+            let watchers = self.watchers();
+            let (label, color) = if paused {
+                ("\u{25CB} Sharing paused".to_string(), DIM_TEXT)
+            } else if self.share_error.is_some() {
+                ("\u{25CF} Sharing (offline)".to_string(), WARN)
+            } else if !watchers.is_empty() {
+                (
+                    format!("\u{25C9} {} is watching", watchers.join(", ")),
+                    ACCENT,
+                )
+            } else {
+                ("\u{25CF} Sharing tabs".to_string(), ONLINE)
+            };
+            bottom = bottom.push(iced::widget::space::horizontal()).push(
+                button(text(label).size(11).color(color))
+                    .padding([4, 8])
+                    .on_press(Message::ToggleSharePause)
+                    .style(|_, status| flat_style(status)),
+            );
+        }
+        // While watching a video together, say so, with a way to stop.
+        let together_bar = self.together.as_ref().map(|t| {
+            container(
+                row![
+                    text(format!("\u{25B6} Watching together with {}", t.name))
+                        .size(12)
+                        .color(ACCENT)
+                        .width(Length::Fill),
+                    button(text("Stop").size(11))
+                        .padding([3, 8])
+                        .on_press(Message::StopTogether)
+                        .style(|_, status| pin_style(false, status)),
+                ]
+                .align_y(iced::Alignment::Center),
+            )
+            .padding([4, 6])
+        });
+        // Menu, sidebar toggle and navigation sit at the top of the
+        // sidebar, Zen style; the empty space beside them moves the window.
+        let loading = self.active_tab().is_some_and(|t| t.loading);
+        let nav = row![
+            toggle_svg_button(
+                icons::dots(),
+                Message::OpenOverlay(Overlay::AppMenu),
+                self.overlay == Some(Overlay::AppMenu)
+            ),
+            toggle_svg_button(icons::sidebar(), Message::ToggleSidebar, false),
+            mouse_area(container(text("")).width(Length::Fill).height(32))
+                .on_press(Message::WindowDrag)
+                .on_double_click(Message::WindowMaximize),
+            toggle_svg_button(icons::back(), Message::Back, false),
+            toggle_svg_button(icons::forward(), Message::Forward, false),
+            toggle_svg_button(
+                if loading {
+                    icons::close()
+                } else {
+                    icons::reload()
+                },
+                Message::Reload,
+                false
+            ),
+        ]
+        .spacing(2)
+        .align_y(iced::Alignment::Center);
+        let nav = container(nav)
+            .height(TOOLBAR_HEIGHT - 4.0)
+            .center_y(TOOLBAR_HEIGHT - 4.0);
+        let mut sidebar = column![nav, top, list]
+            .spacing(8)
+            .padding(iced::Padding {
+                top: 4.0,
+                right: 8.0,
+                bottom: PAGE_MARGIN,
+                left: 4.0,
+            })
+            .width(SIDEBAR_WIDTH - 4.0);
+        if let Some(err) = &self.error {
+            sidebar = sidebar.push(text(format!("Engine error: {err}")).size(12));
+        }
+        if let Some(bar) = together_bar {
+            sidebar = sidebar.push(bar);
+        }
+        sidebar = sidebar.push(bottom);
+
+        // The webview is a native surface placed over the empty area on the right.
+        let page: Element<'_, Message> = if let Some(live) = &self.live {
+            self.live_view(live)
+        } else {
+            match (self.page_covered(), &self.snapshot) {
+                (true, Some(snapshot)) => container(
+                    iced::widget::image(snapshot.clone())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .content_fit(iced::ContentFit::Fill),
+                )
                 .width(Length::Fill)
-                .style(address_style),
+                .height(Length::Fill)
+                .into(),
+                _ => container(text(""))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into(),
+            }
+        };
+        // Without a system frame, the margins around the page are the
+        // window's resize handles.
+        use window::Direction;
+        let edge = |width: Length, height: Length, direction, interaction| {
+            mouse_area(container(text("")).width(width).height(height))
+                .on_press(Message::WindowResize(direction))
+                .interaction(interaction)
+        };
+        let page = column![
+            row![
+                page,
+                edge(
+                    Length::Fixed(PAGE_MARGIN),
+                    Length::Fill,
+                    Direction::East,
+                    mouse::Interaction::ResizingHorizontally
+                ),
+            ]
+            .height(Length::Fill),
+            row![
+                edge(
+                    Length::Fill,
+                    Length::Fixed(PAGE_MARGIN),
+                    Direction::South,
+                    mouse::Interaction::ResizingVertically
+                ),
+                edge(
+                    Length::Fixed(PAGE_MARGIN),
+                    Length::Fixed(PAGE_MARGIN),
+                    Direction::SouthEast,
+                    mouse::Interaction::ResizingDiagonallyDown
+                ),
+            ],
+        ];
+        let west = edge(
+            Length::Fixed(4.0),
+            Length::Fill,
+            Direction::West,
+            mouse::Interaction::ResizingHorizontally,
+        );
+        let mut body = row![west];
+        if !self.hide_sidebar {
+            body = body.push(sidebar);
+        }
+        // The toolbar is a webview of its own drawn over the top of the page
+        // column. In compact mode only a thin strip shows here, which drops
+        // the toolbar down over the page when the mouse reaches it.
+        let top: Element<'_, Message> = if self.settings.compact_toolbar {
+            mouse_area(container(text("")).width(Length::Fill).height(PAGE_MARGIN))
+                .on_enter(Message::ToolbarHover(true))
+                .on_move(|_| Message::ToolbarHover(true))
+                .into()
+        } else {
+            mouse_area(
+                container(text(""))
+                    .width(Length::Fill)
+                    .height(TOOLBAR_HEIGHT),
+            )
+            .on_press(Message::WindowDrag)
+            .into()
+        };
+        let body = body.push(column![top, page]).height(Length::Fill);
+        let base = container(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(|_| container::background(SIDEBAR_BG));
+
+        if let Some(command) = &self.command {
+            return stack![base, self.command_bar(command)].into();
+        }
+        match self.overlay {
+            Some(overlay) => {
+                let panel = match overlay {
+                    Overlay::AppMenu => container(self.app_menu())
+                        .padding(iced::Padding::ZERO.top(TOOLBAR_HEIGHT).left(6.0)),
+                    Overlay::Bookmarks => container(self.bookmarks_list())
+                        .align_right(Length::Fill)
+                        .padding(iced::Padding::ZERO.top(TOOLBAR_HEIGHT).right(100.0)),
+                };
+                // Clicking anywhere outside the panel closes it.
+                let backdrop =
+                    mouse_area(container(text("")).width(Length::Fill).height(Length::Fill))
+                        .on_press(Message::CloseOverlay);
+                stack![base, backdrop, panel].into()
+            }
+            None => base.into(),
+        }
+    }
+
+    /// The ⋯ menu.
+    fn app_menu(&self) -> Element<'_, Message> {
+        let item = |label: &'static str, shortcut: &'static str, message: Message| {
+            button(
+                row![
+                    text(label).size(13).width(Length::Fill),
+                    text(shortcut).size(11).color(DIM_TEXT)
+                ]
+                .align_y(iced::Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([7, 12])
+            .on_press(message)
+            .style(|_, status| tab_style(false, status))
+        };
+        let url = self.active_tab().map(|t| t.url.as_str()).unwrap_or("");
+        let marked = self.bookmarks.contains(url);
+        let level = self.zoom.level(site(url));
+        let zoom_button = |label: &'static str, message: Message| {
+            button(text(label).size(14).center())
+                .width(30)
+                .height(28)
+                .padding(0)
+                .on_press(message)
+                .style(|_, status| pin_style(false, status))
+        };
+        let zoom_row = row![
+            text("Zoom").size(13).width(Length::Fill),
+            zoom_button("\u{2212}", Message::Zoom(zoom::Step::Out)),
+            button(text(zoom::percent(level)).size(12).center())
+                .width(52)
+                .padding([6, 0])
+                .on_press(Message::Zoom(zoom::Step::Reset))
+                .style(|_, status| tab_style(false, status)),
+            zoom_button("+", Message::Zoom(zoom::Step::In)),
         ]
         .spacing(4)
+        .padding([2, 12])
         .align_y(iced::Alignment::Center);
-
-        let toolbar = container(toolbar)
-            .padding([0, 8])
-            .height(TOOLBAR_HEIGHT)
-            .width(Length::Fill)
-            .align_y(iced::alignment::Vertical::Center)
-            .style(|_| container::background(TOOLBAR_BG));
-
-        // The webview is a native surface drawn on top of this area.
-        let page: Element<'_, Message> = match &self.error {
-            Some(err) => text(format!("Engine error: {err}")).into(),
-            None => text("").into(),
+        let divider = || {
+            container(text(""))
+                .height(1)
+                .width(Length::Fill)
+                .style(|_| container::background(FIELD_BG))
         };
+        let items = column![
+            item("New tab", "Ctrl+T", Message::NewTab),
+            item("Reopen closed tab", "Ctrl+Shift+T", Message::ReopenClosed),
+            divider(),
+            item(
+                if marked {
+                    "Remove bookmark"
+                } else {
+                    "Bookmark this page"
+                },
+                "",
+                Message::ToggleBookmark
+            ),
+            item("Bookmarks", "", Message::OpenOverlay(Overlay::Bookmarks)),
+            item("History", "Ctrl+H", Message::ToggleHistory),
+            divider(),
+            item("Find in page", "Ctrl+F", Message::OpenFind),
+            zoom_row,
+            divider(),
+            item("Settings", "", Message::ToggleSettings),
+            item("Exit", "", Message::WindowClose),
+        ]
+        .spacing(2);
+        popup(items, 250.0)
+    }
 
+    /// Every bookmark, to open or remove.
+    fn bookmarks_list(&self) -> Element<'_, Message> {
+        let mut list = column![].spacing(1);
+        if self.bookmarks.items().is_empty() {
+            list = list.push(
+                container(
+                    text("No bookmarks yet. Click the star in the address bar to add one.")
+                        .size(12)
+                        .color(DIM_TEXT),
+                )
+                .padding([8, 10]),
+            );
+        }
+        for mark in self.bookmarks.items() {
+            list = list.push(
+                row![
+                    button(
+                        row![
+                            self.favicon(&mark.url, 16.0, true),
+                            text(mark.label())
+                                .size(13)
+                                .wrapping(Wrapping::None)
+                                .width(Length::Fill)
+                        ]
+                        .spacing(8)
+                        .align_y(iced::Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([6, 10])
+                    .on_press(Message::OpenBookmark(mark.url.clone()))
+                    .style(|_, status| tab_style(false, status)),
+                    button(text("\u{2715}").size(11).center())
+                        .width(24)
+                        .height(24)
+                        .padding(0)
+                        .on_press(Message::RemoveBookmark(mark.url.clone()))
+                        .style(|_, status| flat_style(status)),
+                ]
+                .spacing(2)
+                .align_y(iced::Alignment::Center),
+            );
+        }
+        popup(scrollable(list).height(Length::Shrink), 300.0)
+    }
+
+    /// The centered search bar shown by Ctrl+T and the New tab button.
+    fn command_bar<'a>(&self, command: &'a omnibox::Omnibox) -> Element<'a, Message> {
+        let input = text_input("Search Google or type a URL", &command.value)
+            .id(COMMAND_ID)
+            .on_input(Message::CommandChanged)
+            .on_submit(Message::CommandSubmit)
+            .padding([12, 16])
+            .size(17)
+            .style(address_style);
+        let mut card = column![input].spacing(6);
+        if !command.suggestions.is_empty() {
+            card = card.push(suggestion_list(command, true, 14));
+        }
+        let card = mouse_area(
+            container(card)
+                .padding(10)
+                .width(640)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(MENU_BG)),
+                    border: Border {
+                        radius: 14.0.into(),
+                        width: 1.0,
+                        color: FIELD_BG,
+                    },
+                    ..container::Style::default()
+                }),
+        )
+        .on_press(Message::Noop);
+
+        // Like Zen: the search field sits just above the middle of the
+        // window, with suggestions opening downwards.
+        let top = (self.size.height * 0.5 - 150.0).max(40.0);
+        mouse_area(
+            container(card)
+                .center_x(Length::Fill)
+                .height(Length::Fill)
+                .padding(iced::Padding::ZERO.top(top))
+                .style(|_| container::background(BACKDROP)),
+        )
+        .on_press(Message::CloseCommand)
+        .into()
+    }
+
+    fn tab_row<'a>(&self, tab: &'a Tab) -> Element<'a, Message> {
+        let active = tab.id == self.active;
+        let loaded = Self::is_loaded(tab.id);
+        let label = text(tab.label())
+            .size(13)
+            .wrapping(Wrapping::None)
+            .width(Length::Fill)
+            .color(if loaded || active { TEXT } else { DIM_TEXT });
+
+        let mut content = row![
+            self.favicon(&tab.url, 16.0, loaded || active),
+            container(label).clip(true).width(Length::Fill)
+        ]
+        .spacing(10)
+        .align_y(iced::Alignment::Center);
+        // Pinned tabs show − to unload them (they always stay in the list);
+        // other tabs show ✕, which closes them.
+        let symbol = match (tab.pinned, loaded) {
+            (true, true) => Some("\u{2212}"),
+            (true, false) => None,
+            (false, _) => Some("\u{2715}"),
+        };
+        if let Some(symbol) = symbol {
+            content = content.push(
+                button(text(symbol).size(12).center())
+                    .width(22)
+                    .height(22)
+                    .padding(0)
+                    .on_press(Message::TabButton(tab.id))
+                    .style(|_, status| flat_style(status)),
+            );
+        }
+
+        let row = button(content)
+            .width(Length::Fill)
+            .padding([5, 10])
+            .on_press(Message::SelectTab(tab.id))
+            .style(move |_, status| tab_style(active, status));
+        mouse_area(row)
+            .on_right_press(Message::OpenMenu(tab.id))
+            .into()
+    }
+
+    /// A pinned tab as a square tile with its site icon. A loaded tile shows
+    /// − on hover, which unloads it; unloaded tiles are dimmed.
+    fn pin_tile<'a>(&self, tab: &'a Tab) -> Element<'a, Message> {
+        let active = tab.id == self.active;
+        let loaded = Self::is_loaded(tab.id);
+        let tile = button(
+            container(self.favicon(&tab.url, 22.0, loaded || active))
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(PIN_TILE_HEIGHT)
+        .padding(0)
+        .on_press(Message::SelectTab(tab.id))
+        .style(move |_, status| pin_style(active, status));
+        let mut layers = stack![tile].width(Length::Fill);
+        if loaded && self.hovered_pin == Some(tab.id) {
+            layers = layers.push(
+                container(
+                    button(text("\u{2212}").size(11).center())
+                        .width(18)
+                        .height(18)
+                        .padding(0)
+                        .on_press(Message::TabButton(tab.id))
+                        .style(|_, status| flat_style(status)),
+                )
+                .align_right(Length::Fill)
+                .padding(3),
+            );
+        }
+        mouse_area(layers)
+            .on_enter(Message::HoverPin(Some(tab.id)))
+            .on_exit(Message::HoverPin(None))
+            .on_right_press(Message::OpenMenu(tab.id))
+            .into()
+    }
+
+    /// The site icon for `url`, or its first letter until the icon arrives.
+    fn favicon(&self, url: &str, size: f32, bright: bool) -> Element<'static, Message> {
+        let site = site(url);
+        let opacity: f32 = if bright { 1.0 } else { 0.45 };
+        if let Some(handle) = self.favicons.get(site) {
+            return iced::widget::image(handle.clone())
+                .width(size)
+                .height(size)
+                .opacity(opacity)
+                .into();
+        }
+        let letter = site
+            .trim_start_matches("www.")
+            .chars()
+            .next()
+            .map(|c| c.to_ascii_uppercase().to_string())
+            .unwrap_or_default();
+        let color = if bright { TEXT } else { DIM_TEXT };
+        container(text(letter).size(size * 0.6).color(color))
+            .width(size)
+            .height(size)
+            .center_x(size)
+            .center_y(size)
+            .style(|_| container::Style {
+                background: Some(Background::Color(FIELD_BG)),
+                border: Border::default().rounded(4),
+                ..container::Style::default()
+            })
+            .into()
+    }
+
+    /// The settings panel, shown in the sidebar.
+    fn settings_view(&self) -> Element<'_, Message> {
+        let heading = |label| text(label).size(11).color(DIM_TEXT);
+        let mut engines = row![].spacing(4);
+        for engine in settings::SearchEngine::ALL {
+            let active = self.settings.search == engine;
+            engines = engines.push(
+                button(text(engine.name()).size(11).center())
+                    .width(Length::Fill)
+                    .padding([6, 4])
+                    .on_press(Message::SetSearch(engine))
+                    .style(move |_, status| pin_style(active, status)),
+            );
+        }
+        let home = text_input("https://www.google.com", &self.settings.home)
+            .on_input(Message::HomeChanged)
+            .padding([6, 10])
+            .size(12)
+            .style(address_style);
+        let switch = |label, on: bool, message: fn(bool) -> Message| {
+            iced::widget::toggler(on)
+                .label(label)
+                .text_size(13)
+                .size(16)
+                .spacing(8)
+                .on_toggle(message)
+        };
+        let action = |label, message| {
+            button(text(label).size(12))
+                .width(Length::Fill)
+                .padding([6, 10])
+                .on_press(message)
+                .style(|_, status| pin_style(false, status))
+        };
+        let content = column![
+            text("Settings").size(15),
+            heading("Search engine"),
+            engines,
+            heading("Home page"),
+            home,
+            heading("Browsing"),
+            switch(
+                "Block ads and trackers",
+                self.settings.block_ads,
+                Message::SetBlockAds
+            ),
+            switch(
+                "Pause videos in background tabs (not YouTube)",
+                self.settings.pause_background_video,
+                Message::SetPauseVideo
+            ),
+            switch(
+                "Hide the toolbar until the mouse reaches the top",
+                self.settings.compact_toolbar,
+                Message::SetCompactToolbar
+            ),
+            heading("Tab sharing"),
+            self.share_settings(),
+            heading("Data"),
+            action(
+                "Import from another browser",
+                Message::Import(import::Msg::Open)
+            ),
+            action("Reset zoom on all sites", Message::ResetAllZoom),
+            action("Clear history", Message::ClearHistory),
+            text(format!("RBz {}", env!("CARGO_PKG_VERSION")))
+                .size(11)
+                .color(DIM_TEXT),
+        ]
+        .spacing(8)
+        .padding([4, 6]);
+        scrollable(content).height(Length::Fill).into()
+    }
+
+    /// The history panel: a search box and recent visits, newest first.
+    fn history_view(&self) -> Element<'_, Message> {
+        let query = self.history_query.to_lowercase();
+        let search = text_input("Search history", &self.history_query)
+            .on_input(Message::HistoryQuery)
+            .padding([6, 10])
+            .size(13)
+            .style(address_style);
+
+        let mut list = column![].spacing(1);
+        let matches = self
+            .history
+            .entries()
+            .filter(|e| {
+                query.is_empty()
+                    || e.url.to_lowercase().contains(&query)
+                    || e.title.to_lowercase().contains(&query)
+            })
+            .take(300);
+        let mut any = false;
+        for entry in matches {
+            any = true;
+            let title = if entry.title.is_empty() {
+                entry.url.as_str()
+            } else {
+                entry.title.as_str()
+            };
+            let detail = format!(
+                "{}  \u{00B7}  {}",
+                history::ago(entry.time),
+                host(&entry.url)
+            );
+            let item = column![
+                text(title).size(13).wrapping(Wrapping::None),
+                text(detail)
+                    .size(11)
+                    .color(DIM_TEXT)
+                    .wrapping(Wrapping::None),
+            ]
+            .spacing(1);
+            list = list.push(
+                button(container(item).clip(true).width(Length::Fill))
+                    .width(Length::Fill)
+                    .padding([5, 10])
+                    .on_press(Message::OpenFromHistory(entry.url.clone()))
+                    .style(|_, status| tab_style(false, status)),
+            );
+        }
+        if !any {
+            let empty = if self.history.is_empty() {
+                "No history yet"
+            } else {
+                "No matches"
+            };
+            list = list.push(container(text(empty).size(13).color(DIM_TEXT)).padding([5, 10]));
+        }
+
+        let clear = button(text("Clear history").size(12))
+            .padding([5, 10])
+            .on_press(Message::ClearHistory)
+            .style(|_, status| flat_style(status));
+
+        column![search, scrollable(list).height(Length::Fill), clear]
+            .spacing(6)
+            .height(Length::Fill)
+            .into()
+    }
+
+    /// The right-click menu, shown inline under its tab so it never ends up
+    /// behind the page (the webview is drawn above the chrome).
+    /// The other browser's tabs, below ours.
+    fn partner_view(&self) -> Element<'_, Message> {
+        let now = partner::now();
+        let mut list = column![].spacing(1);
+        if self.partners.is_empty() {
+            let note = if self.share_error.is_some() {
+                "Can't reach the relay right now."
+            } else {
+                "Waiting for the other browser. Give it the same pairing code in Settings."
+            };
+            list = list.push(container(text(note).size(11).color(DIM_TEXT)).padding([4, 10]));
+        }
+        for other in &self.partners {
+            let online = other.online(now);
+            let status = if !online {
+                format!("last seen {}", other.seen(now))
+            } else if other.paused {
+                "paused sharing".to_string()
+            } else if other.focused {
+                "browsing now".to_string()
+            } else {
+                "away".to_string()
+            };
+            list = list.push(
+                container(
+                    row![
+                        text("\u{25CF}")
+                            .size(10)
+                            .color(if online { ONLINE } else { DIM_TEXT }),
+                        text(format!("{}'s tabs", other.name)).size(12),
+                        text(status).size(11).color(DIM_TEXT),
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+                )
+                .padding([6, 10]),
+            );
+            for tab in &other.tabs {
+                let title = if tab.title.is_empty() {
+                    site(&tab.url).to_string()
+                } else {
+                    tab.title.clone()
+                };
+                let mut line = row![
+                    self.favicon(&tab.url, 16.0, online),
+                    container(
+                        text(title)
+                            .size(13)
+                            .wrapping(Wrapping::None)
+                            .color(if online { TEXT } else { DIM_TEXT })
+                    )
+                    .clip(true)
+                    .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(iced::Alignment::Center);
+                if tab.audio {
+                    line = line.push(text("\u{266A}").size(12).color(DIM_TEXT));
+                }
+                if tab.active && online {
+                    line = line.push(text("viewing").size(10).color(ONLINE));
+                }
+                list = list.push(
+                    button(line)
+                        .width(Length::Fill)
+                        .padding([5, 10])
+                        .on_press(Message::PartnerTab(other.device.clone(), tab.url.clone()))
+                        .style(|_, status| tab_style(false, status)),
+                );
+            }
+        }
         column![
-            toolbar,
-            container(page).width(Length::Fill).height(Length::Fill)
+            container(
+                container(text(""))
+                    .height(1)
+                    .width(Length::Fill)
+                    .style(|_| container::background(FIELD_BG))
+            )
+            .padding([6, 4]),
+            list
         ]
         .into()
+    }
+
+    /// Their tab, live, in place of our page.
+    fn live_view<'a>(&self, live: &'a LiveView) -> Element<'a, Message> {
+        let small = |label, message| {
+            button(text(label).size(12))
+                .padding([4, 10])
+                .on_press(message)
+                .style(|_, status| pin_style(false, status))
+        };
+        let title = if live.title.is_empty() {
+            site(&live.url).to_string()
+        } else {
+            live.title.clone()
+        };
+        let header = row![
+            text(format!("\u{25C9} Watching {}", live.name))
+                .size(13)
+                .color(ACCENT),
+            container(
+                text(title)
+                    .size(12)
+                    .color(DIM_TEXT)
+                    .wrapping(Wrapping::None)
+            )
+            .clip(true)
+            .width(Length::Fill),
+            small("Open this page", Message::OpenLivePage),
+            small("Stop watching", Message::StopLive),
+        ]
+        .spacing(10)
+        .align_y(iced::Alignment::Center);
+        let body: Element<'a, Message> = match (&live.picture, live.private) {
+            (_, true) => container(
+                text(format!("{} is on a private tab.", live.name))
+                    .size(14)
+                    .color(DIM_TEXT),
+            )
+            .center(Length::Fill)
+            .into(),
+            (Some(picture), false) => iced::widget::image(picture.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .content_fit(iced::ContentFit::Contain)
+                .into(),
+            (None, false) => container(
+                text(format!("Connecting to {}'s tab\u{2026}", live.name))
+                    .size(14)
+                    .color(DIM_TEXT),
+            )
+            .center(Length::Fill)
+            .into(),
+        };
+        container(column![container(header).padding([6, 10]), body])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(|_| container::background(Color::from_rgb(0.06, 0.06, 0.07)))
+            .into()
+    }
+
+    /// The tab sharing part of Settings.
+    fn share_settings(&self) -> Element<'_, Message> {
+        let field = |placeholder: &str, value: &str, message: fn(String) -> Message| {
+            text_input(placeholder, value)
+                .on_input(message)
+                .padding([6, 10])
+                .size(12)
+                .style(address_style)
+        };
+        let small = |label, message| {
+            button(text(label).size(11))
+                .padding([6, 8])
+                .on_press(message)
+                .style(|_, status| pin_style(false, status))
+        };
+        let mut content = column![
+            text(
+                "See each other's open tabs. Both browsers need the same relay and \
+                 pairing code; tabs are encrypted with the code before they leave \
+                 this computer."
+            )
+            .size(11)
+            .color(DIM_TEXT),
+            field(
+                "Your name",
+                &self.settings.share_name,
+                Message::SetShareName
+            ),
+            field(
+                "Relay (https://....firebasedatabase.app)",
+                &self.settings.share_relay,
+                Message::SetShareRelay
+            ),
+            row![
+                field(
+                    "Pairing code",
+                    &self.settings.share_code,
+                    Message::SetShareCode
+                ),
+                small("New", Message::NewShareCode),
+                small("Copy", Message::CopyShareCode),
+            ]
+            .spacing(4)
+            .align_y(iced::Alignment::Center),
+        ]
+        .spacing(6);
+        let relay_ok = partner::relay_base(&self.settings.share_relay).is_some();
+        let code_ok = partner::pairing(&self.settings.share_code).is_some();
+        let status = if !self.settings.share_relay.is_empty() && !relay_ok {
+            Some(("The relay must be an https:// address.".to_string(), WARN))
+        } else if !self.settings.share_code.is_empty() && !code_ok {
+            Some((
+                "That isn't a pairing code (it starts with rbz-).".to_string(),
+                WARN,
+            ))
+        } else if let Some(err) = &self.share_error {
+            Some((format!("Can't reach the relay: {err}"), WARN))
+        } else if self.sharing().is_some() {
+            let note = if self.settings.share_paused {
+                "Paused: your tabs are hidden."
+            } else {
+                "On. Right-click a tab to keep it private."
+            };
+            Some((note.to_string(), ONLINE))
+        } else {
+            None
+        };
+        if let Some((message, color)) = status {
+            content = content.push(text(message).size(11).color(color));
+        }
+        if self.sharing().is_some() {
+            content = content.push(
+                iced::widget::toggler(self.settings.share_paused)
+                    .label("Pause sharing")
+                    .text_size(13)
+                    .size(16)
+                    .spacing(8)
+                    .on_toggle(|_| Message::ToggleSharePause),
+            );
+        }
+        content.into()
+    }
+
+    fn tab_menu<'a>(&self, tab: &'a Tab) -> Element<'a, Message> {
+        let loaded = Self::is_loaded(tab.id);
+        let item = |label: &'a str, message: Message| {
+            button(text(label).size(13))
+                .width(Length::Fill)
+                .padding([5, 10])
+                .on_press(message)
+                .style(|_, status| tab_style(false, status))
+        };
+        let mut items = column![].spacing(1);
+        items = items.push(item(
+            if loaded { "Reload" } else { "Load" },
+            Message::ReloadTab(tab.id),
+        ));
+        if loaded && tab.pinned {
+            items = items.push(item("Unload", Message::UnloadTab(tab.id)));
+        }
+        items = items.push(item(
+            if tab.pinned { "Unpin tab" } else { "Pin tab" },
+            Message::TogglePin(tab.id),
+        ));
+        if self.sharing().is_some() {
+            items = items.push(item(
+                if tab.private {
+                    "Share this tab again"
+                } else {
+                    "Keep private (don't share)"
+                },
+                Message::TogglePrivate(tab.id),
+            ));
+        }
+        if !tab.pinned {
+            items = items.push(item("Close tab", Message::CloseTab(tab.id)));
+        }
+        container(items)
+            .padding(4)
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(MENU_BG)),
+                border: Border::default().rounded(8),
+                ..container::Style::default()
+            })
+            .into()
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -263,37 +3012,303 @@ impl Browser {
         } else {
             Subscription::none()
         };
+        // Frames only while the toolbar slides, or waits for the mouse.
+        let frames = if self.slide.is_some() || self.hover_since.is_some() {
+            iced::time::every(Duration::from_millis(8)).map(|_| Message::ToolbarFrame)
+        } else {
+            Subscription::none()
+        };
+        // Tab sharing checks in every 5 seconds while it is set up.
+        // Every second while watching together or live, so it keeps up.
+        let busy = self.together.is_some() || self.live.is_some() || !self.watchers().is_empty();
+        let share = match (self.sharing().is_some(), busy) {
+            (false, _) => Subscription::none(),
+            (true, false) => iced::time::every(Duration::from_secs(5)).map(|_| Message::ShareTick),
+            (true, true) => iced::time::every(Duration::from_secs(1)).map(|_| Message::ShareTick),
+        };
+        // Live view pictures, a few times a second.
+        let frames_live =
+            if self.sharing().is_some() && (self.live.is_some() || !self.watchers().is_empty()) {
+                iced::time::every(Duration::from_millis(600)).map(|_| Message::FrameTick)
+            } else {
+                Subscription::none()
+            };
+        let focus = iced::event::listen_with(|event, _, _| match event {
+            Event::Window(window::Event::Focused) => Some(Message::WindowFocus(true)),
+            Event::Window(window::Event::Unfocused) => Some(Message::WindowFocus(false)),
+            _ => None,
+        });
         Subscription::batch([
+            frames,
+            share,
+            frames_live,
+            focus,
             window::resize_events().map(|(id, size)| Message::Resized(id, size)),
             Subscription::run(engine_events),
-            pump,
+            iced::event::listen_with(|event, status, _window| {
+                if std::env::var_os("RBZ_DEBUG").is_some()
+                    && matches!(
+                        event,
+                        Event::Mouse(
+                            mouse::Event::ButtonPressed(_)
+                                | mouse::Event::ButtonReleased(_)
+                                | mouse::Event::CursorEntered
+                                | mouse::Event::CursorLeft
+                        ) | Event::Window(window::Event::Focused | window::Event::Unfocused)
+                    )
+                {
+                    eprintln!("rbz: {} event {event:?} {status:?}", debug_ms());
+                }
+                None
+            }),
+            iced::event::listen_with(|event, status, _window| {
+                if std::env::var_os("RBZ_DEBUG").is_some()
+                    && let Event::Mouse(mouse::Event::CursorMoved { position }) = event
+                {
+                    eprintln!("rbz: {} cursor {position:?} {status:?}", debug_ms());
+                }
+                None
+            }),
             iced::event::listen_with(|event, _status, _window| match event {
                 Event::Mouse(mouse::Event::ButtonPressed(_)) => Some(Message::ChromeClicked),
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(key::Named::Escape),
+                    ..
+                }) => Some(Message::CloseMenu),
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(key::Named::ArrowDown),
+                    ..
+                }) => Some(Message::MoveSelection(1)),
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(key::Named::ArrowUp),
+                    ..
+                }) => Some(Message::MoveSelection(-1)),
+                Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                    shortcut(&key, modifiers)
+                }
                 _ => None,
             }),
+            pump,
         ])
     }
 }
 
-const TOOLBAR_BG: Color = Color::from_rgb(0.11, 0.11, 0.13);
+/// Dropdown rows for an address bar: past searches and pages, the picked
+/// one highlighted.
+fn suggestion_list(omnibox: &omnibox::Omnibox, new_tab: bool, size: u32) -> Element<'_, Message> {
+    let size = size as f32;
+    let mut list = column![].spacing(1);
+    for (i, suggestion) in omnibox.suggestions.iter().enumerate() {
+        let (main, detail) = match suggestion {
+            history::Suggestion::Search(terms) => (terms.as_str(), "Google search".to_string()),
+            history::Suggestion::Page { url, title } => {
+                let bare = history::bare(url);
+                if title.is_empty() {
+                    (bare, String::new())
+                } else {
+                    (title.as_str(), bare.to_string())
+                }
+            }
+        };
+        let mut item = column![text(main).size(size).wrapping(Wrapping::None)].spacing(1);
+        if !detail.is_empty() {
+            item = item.push(
+                text(detail)
+                    .size(size - 2.0)
+                    .color(DIM_TEXT)
+                    .wrapping(Wrapping::None),
+            );
+        }
+        let selected = omnibox.selected == Some(i);
+        list = list.push(
+            button(container(item).clip(true).width(Length::Fill))
+                .width(Length::Fill)
+                .padding([5, 10])
+                .on_press(Message::OpenSuggestion {
+                    url: omnibox::suggestion_url(suggestion),
+                    new_tab,
+                })
+                .style(move |_, status| tab_style(selected, status)),
+        );
+    }
+    list.into()
+}
+
+/// The host part of a URL, for compact display.
+/// Wall-clock milliseconds, to line debug logs up with the test script.
+fn debug_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
+/// The host a tab's icon is looked up by (empty for non-web pages).
+fn site(url: &str) -> &str {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let host = host(url);
+        host.split(':').next().unwrap_or(host)
+    } else {
+        ""
+    }
+}
+
+fn host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split(['/', '?', '#']).next().unwrap_or(rest)
+}
+
+/// Keyboard shortcuts, active while the browser chrome has focus. The page
+/// forwards the same ones by name (see `named_shortcut`).
+fn shortcut(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Message> {
+    if let keyboard::Key::Named(key::Named::F5) = key.as_ref() {
+        return Some(Message::Reload);
+    }
+    if !modifiers.command() || modifiers.alt() {
+        return None;
+    }
+    let name = match key.as_ref() {
+        keyboard::Key::Named(key::Named::Tab) if modifiers.shift() => "prev-tab".to_string(),
+        keyboard::Key::Named(key::Named::Tab) => "next-tab".to_string(),
+        keyboard::Key::Character(c) => {
+            let c = c.to_lowercase();
+            match (modifiers.shift(), c.as_str()) {
+                (true, "t") => "reopen".to_string(),
+                (true, "+" | "=") | (false, "+" | "=") => "zoom-in".to_string(),
+                (false, "-") => "zoom-out".to_string(),
+                (false, "0") => "zoom-reset".to_string(),
+                (false, "r") => return Some(Message::Reload),
+                (false, "t" | "w" | "l" | "h" | "f") => c,
+                (false, d) if d.len() == 1 && d.chars().all(|ch| ('1'..='9').contains(&ch)) => {
+                    format!("tab-{d}")
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    named_shortcut(&name)
+}
+
+/// Browser shortcuts by name, shared by the chrome and the page.
+fn named_shortcut(name: &str) -> Option<Message> {
+    Some(match name {
+        "t" => Message::NewTab,
+        "w" => Message::CloseActiveTab,
+        "l" => Message::FocusAddress,
+        "h" => Message::ToggleHistory,
+        "f" => Message::OpenFind,
+        "reopen" => Message::ReopenClosed,
+        "next-tab" => Message::CycleTab(1),
+        "prev-tab" => Message::CycleTab(-1),
+        "zoom-in" => Message::Zoom(zoom::Step::In),
+        "zoom-out" => Message::Zoom(zoom::Step::Out),
+        "zoom-reset" => Message::Zoom(zoom::Step::Reset),
+        _ => Message::SelectIndex(name.strip_prefix("tab-")?.parse().ok()?),
+    })
+}
+
+const SIDEBAR_BG: Color = Color::from_rgb(0.11, 0.11, 0.13);
 const FIELD_BG: Color = Color::from_rgb(0.18, 0.18, 0.21);
+const HOVER_BG: Color = Color::from_rgb(0.16, 0.16, 0.19);
+const ACTIVE_BG: Color = Color::from_rgb(0.23, 0.23, 0.27);
+const ONLINE: Color = Color::from_rgb(0.35, 0.8, 0.5);
+const WARN: Color = Color::from_rgb(0.9, 0.65, 0.3);
+const TEXT: Color = Color::from_rgb(0.88, 0.88, 0.92);
+const DIM_TEXT: Color = Color::from_rgb(0.55, 0.55, 0.6);
+const MENU_BG: Color = Color::from_rgb(0.15, 0.15, 0.18);
+const BACKDROP: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.5);
 const ACCENT: Color = Color::from_rgb(0.55, 0.45, 0.95);
 
-fn nav_button(label: &str, message: Message) -> Element<'_, Message> {
-    button(text(label).size(16).center())
-        .width(34)
-        .height(32)
-        .on_press(message)
-        .style(|_, status| {
-            let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: hover.then_some(Background::Color(FIELD_BG)),
-                text_color: Color::from_rgb(0.85, 0.85, 0.9),
-                border: Border::default().rounded(8),
-                ..button::Style::default()
-            }
-        })
-        .into()
+/// A floating panel for menus.
+fn popup<'a>(content: impl Into<Element<'a, Message>>, width: f32) -> Element<'a, Message> {
+    // Swallow clicks so they don't reach the backdrop, which closes it.
+    mouse_area(
+        container(content)
+            .padding(6)
+            .width(width)
+            .style(|_| container::Style {
+                background: Some(Background::Color(MENU_BG)),
+                border: Border {
+                    radius: 10.0.into(),
+                    width: 1.0,
+                    color: FIELD_BG,
+                },
+                shadow: iced::Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.5),
+                    offset: iced::Vector::new(0.0, 4.0),
+                    blur_radius: 16.0,
+                },
+                ..container::Style::default()
+            }),
+    )
+    .on_press(Message::Noop)
+    .into()
+}
+
+fn toggle_svg_button(
+    icon: iced::widget::svg::Handle,
+    message: Message,
+    active: bool,
+) -> Element<'static, Message> {
+    button(
+        iced::widget::svg(icon)
+            .width(16)
+            .height(16)
+            .style(|_, _| iced::widget::svg::Style { color: Some(TEXT) }),
+    )
+    .width(32)
+    .height(32)
+    .padding(8)
+    .on_press(message)
+    .style(move |_, status| tab_style(active, status))
+    .into()
+}
+
+fn pin_style(active: bool, status: button::Status) -> button::Style {
+    let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    let background = if active {
+        ACTIVE_BG
+    } else if hover {
+        HOVER_BG
+    } else {
+        FIELD_BG
+    };
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color: TEXT,
+        border: Border {
+            radius: 10.0.into(),
+            width: if active { 1.0 } else { 0.0 },
+            color: ACCENT,
+        },
+        ..button::Style::default()
+    }
+}
+
+fn flat_style(status: button::Status) -> button::Style {
+    let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: hover.then_some(Background::Color(FIELD_BG)),
+        text_color: TEXT,
+        border: Border::default().rounded(8),
+        ..button::Style::default()
+    }
+}
+
+fn tab_style(active: bool, status: button::Status) -> button::Style {
+    let background = if active {
+        Some(ACTIVE_BG)
+    } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+        Some(HOVER_BG)
+    } else {
+        None
+    };
+    button::Style {
+        background: background.map(Background::Color),
+        text_color: TEXT,
+        border: Border::default().rounded(8),
+        ..button::Style::default()
+    }
 }
 
 fn address_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
@@ -305,7 +3320,7 @@ fn address_style(theme: &Theme, status: text_input::Status) -> text_input::Style
             width: 1.0,
             color: if focused { ACCENT } else { FIELD_BG },
         },
-        value: Color::from_rgb(0.92, 0.92, 0.95),
+        value: TEXT,
         placeholder: Color::from_rgb(0.5, 0.5, 0.55),
         ..text_input::default(theme, status)
     }

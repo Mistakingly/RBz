@@ -4,11 +4,38 @@
 //! the system WebView backend (wry) can later be joined by a Servo backend
 //! without touching the UI code.
 
+pub mod blocker;
 mod url;
+#[cfg(windows)]
+mod windows;
 mod wry_backend;
 
-pub use url::normalize_input;
+pub use url::{normalize_input, set_search_url};
 pub use wry_backend::WryEngine;
+pub use wry_backend::{js_string, webview2_user_data};
+
+/// A cookie to add to the browser's cookie jar (see [`WryEngine::add_cookies`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cookie {
+    pub name: String,
+    pub value: String,
+    /// The host; with a leading dot it also covers subdomains.
+    pub domain: String,
+    pub path: String,
+    /// Seconds since the Unix epoch; `None` for a session cookie.
+    pub expires: Option<f64>,
+    pub secure: bool,
+    pub http_only: bool,
+    /// `None` leaves it to the browser.
+    pub same_site: Option<SameSite>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SameSite {
+    None,
+    Lax,
+    Strict,
+}
 
 /// Position and size of a webview inside its parent window, in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -25,6 +52,27 @@ pub enum EngineEvent {
     LoadStarted(String),
     LoadFinished(String),
     TitleChanged(String),
+    /// The page asked to open a link in a new window (for example `target="_blank"`).
+    NewWindowRequested(String),
+    /// A browser shortcut (Ctrl/Cmd + key) pressed while the page had focus.
+    Shortcut(String),
+    /// The page changed its address without a page load (for example a
+    /// video opened on YouTube or X, which are single-page apps).
+    UrlChanged(String),
+    /// A picture of the page, as PNG bytes, asked for with
+    /// [`Engine::capture`]. Empty when the capture failed.
+    Snapshot(Vec<u8>),
+    /// A PNG picture of the page for live view (see
+    /// [`WryEngine::capture_frame`]).
+    Frame(Vec<u8>),
+    /// The page's main video was played, paused or seeked by the user (or
+    /// its state was asked for): `<play|pause|seeked|state> <paused 0/1>
+    /// <seconds>`. See [`WryEngine::watch_media`].
+    Media(String),
+    /// How many matches the last [`Engine::find`] has on the page.
+    FindResult(u32),
+    /// A command from a browser-UI webview (see [`WryEngine::new_ui`]).
+    Ui(String),
 }
 
 /// What the shell can ask any engine backend to do.
@@ -38,7 +86,22 @@ pub trait Engine {
     /// Takes keyboard focus away from the page, back to the browser chrome.
     fn focus_parent(&self);
     fn set_bounds(&self, bounds: Bounds);
+    /// Shows or hides the page. Hidden pages are told they are in the
+    /// background so the engine can reduce their memory use.
+    fn set_visible(&self, visible: bool);
     fn current_url(&self) -> Option<String>;
+    /// Finds `query` on the page and selects the next (or previous) match.
+    /// `restart` starts again from the top, for a new query. An empty query
+    /// clears the selection. Reports [`EngineEvent::FindResult`].
+    fn find(&self, query: &str, backwards: bool, restart: bool);
+    /// Sets the page zoom (1.0 is 100%).
+    fn set_zoom(&self, factor: f64);
+    /// Pauses any audio or video playing on the page.
+    fn pause_media(&self);
+    /// Asks for a picture of the page, delivered later as
+    /// [`EngineEvent::Snapshot`]. Returns false when the backend cannot
+    /// take one, in which case no event follows.
+    fn capture(&self) -> bool;
 }
 
 /// Prepares the platform toolkit the engine needs. Call once on the main
