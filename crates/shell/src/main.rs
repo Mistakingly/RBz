@@ -12,6 +12,7 @@ mod favicon;
 mod history;
 mod icons;
 mod import;
+mod instance;
 mod omnibox;
 mod partner;
 mod session;
@@ -114,11 +115,20 @@ fn engine_events() -> impl Stream<Item = Message> {
         .map(|(id, event)| Message::Engine(id, event))
 }
 
+fn opened_again() -> impl Stream<Item = Message> {
+    instance::requests().map(Message::OpenedAgain)
+}
+
 fn main() -> iced::Result {
     prefer_x11();
     if let Err(err) = rbz_engine::init_platform() {
         eprintln!("rbz: could not initialise the platform toolkit: {err}");
         std::process::exit(1);
+    }
+    match instance::claim(&[]) {
+        instance::Claim::First => {}
+        instance::Claim::HandedOver => return Ok(()),
+        instance::Claim::Refused => session::turn_off(),
     }
     rbz_engine::blocker::start_loading();
 
@@ -305,6 +315,8 @@ struct FindBar {
 #[derive(Debug, Clone)]
 enum Message {
     WindowReady(Option<window::Id>),
+    /// RBz was started again, with these addresses to open.
+    OpenedAgain(Vec<String>),
     WebviewCreated(TabId, Result<(), String>),
     Resized(window::Id, Size),
     AddressChanged(String),
@@ -312,6 +324,8 @@ enum Message {
     Back,
     Forward,
     Reload,
+    /// The ✕ shown in place of Reload while a page loads.
+    Stop,
     NewTab,
     SelectTab(TabId),
     CloseTab(TabId),
@@ -634,7 +648,8 @@ impl Browser {
             "sidebar" => Message::ToggleSidebar,
             "back" => Message::Back,
             "forward" => Message::Forward,
-            "reload" | "stop" => Message::Reload,
+            "reload" => Message::Reload,
+            "stop" => Message::Stop,
             "drag" => Message::WindowDrag,
             "min" => Message::WindowMinimize,
             "max" => Message::WindowMaximize,
@@ -715,6 +730,26 @@ impl Browser {
             private: false,
         });
         id
+    }
+
+    /// RBz was started again while this one is open: shows this window and
+    /// opens the addresses the other one was given.
+    fn opened_again(&mut self, urls: Vec<String>) -> Task<Message> {
+        self.close_overlay();
+        if !urls.is_empty() && self.command.take().is_some() {
+            self.uncover_page();
+        }
+        let mut tasks = Vec::new();
+        for url in urls {
+            tasks.push(match self.tabs.iter().find(|t| t.url == url) {
+                Some(tab) => self.activate(tab.id),
+                None => self.open_tab(url),
+            });
+        }
+        if let Some(window) = self.window {
+            tasks.push(window::minimize(window, false).chain(window::gain_focus(window)));
+        }
+        Task::batch(tasks)
     }
 
     fn open_tab(&mut self, url: String) -> Task<Message> {
@@ -1350,6 +1385,14 @@ impl Browser {
             Message::Back => with_engine(self.active, |e| e.back()),
             Message::Forward => with_engine(self.active, |e| e.forward()),
             Message::Reload => with_engine(self.active, |e| e.reload()),
+            Message::Stop => {
+                with_engine(self.active, |e| e.stop());
+                let active = self.active;
+                if let Some(tab) = self.tab_mut(active) {
+                    tab.loading = false;
+                }
+            }
+            Message::OpenedAgain(urls) => return self.opened_again(urls),
             Message::NewTab => {
                 // Zen-style: a search bar in the middle of the window. The
                 // page is hidden meanwhile, because the native webview would
@@ -2178,15 +2221,11 @@ impl Browser {
                 .on_double_click(Message::WindowMaximize),
             toggle_svg_button(icons::back(), Message::Back, false),
             toggle_svg_button(icons::forward(), Message::Forward, false),
-            toggle_svg_button(
-                if loading {
-                    icons::close()
-                } else {
-                    icons::reload()
-                },
-                Message::Reload,
-                false
-            ),
+            if loading {
+                toggle_svg_button(icons::close(), Message::Stop, false)
+            } else {
+                toggle_svg_button(icons::reload(), Message::Reload, false)
+            },
         ]
         .spacing(2)
         .align_y(iced::Alignment::Center);
@@ -3045,6 +3084,7 @@ impl Browser {
             focus,
             window::resize_events().map(|(id, size)| Message::Resized(id, size)),
             Subscription::run(engine_events),
+            Subscription::run(opened_again),
             iced::event::listen_with(|event, status, _window| {
                 if std::env::var_os("RBZ_DEBUG").is_some()
                     && matches!(
