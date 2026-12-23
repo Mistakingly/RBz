@@ -4,6 +4,7 @@
 //! tab kept private from tab sharing.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SavedTab {
@@ -14,7 +15,18 @@ pub struct SavedTab {
     pub private: bool,
 }
 
+/// Set when another RBz owns the saved tabs (see instance.rs).
+static OFF: AtomicBool = AtomicBool::new(false);
+
+/// Leaves the saved tabs alone from now on: nothing is loaded or saved.
+pub fn turn_off() {
+    OFF.store(true, Ordering::Relaxed);
+}
+
 fn file() -> Option<PathBuf> {
+    if OFF.load(Ordering::Relaxed) {
+        return None;
+    }
     Some(crate::config_dir()?.join("session.tsv"))
 }
 

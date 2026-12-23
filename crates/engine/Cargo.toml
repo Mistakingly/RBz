@@ -12,6 +12,8 @@ adblock = { version = "0.13", default-features = false, features = ["embedded-do
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
+# The same version wry uses, for stopping a page load.
+webkit2gtk = "3"
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
