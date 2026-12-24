@@ -1,7 +1,18 @@
 [workspace]
 resolver = "3"
-members = ["crates/engine", "crates/shell"]
+members = ["crates/engine", "crates/import", "crates/shell"]
 
 [workspace.package]
 edition = "2024"
 version = "0.1.0"
+
+# Live view shrinks and encrypts a picture a few times a second, which is
+# far too slow unoptimised; keep debug builds usable.
+[profile.dev.package]
+image = { opt-level = 3 }
+png = { opt-level = 3 }
+fdeflate = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }
+zune-jpeg = { opt-level = 3 }
+chacha20 = { opt-level = 3 }
+poly1305 = { opt-level = 3 }
